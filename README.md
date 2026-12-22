@@ -27,7 +27,7 @@ A losing split is punished exponentially; balanced profit in both splits beats t
 | Order cap | 25% of equity **AND** 10% of last-minute traded volume |
 | Typical tranche caps | BTC ~$9,500, ETH ~$7,000, others $3,000–$4,500 |
 
-Orders are built in tranches at the coin cap; on rejection halve once then stop building.
+Orders are built in tranches; on `volume_cap` rejection, the bot learns the actual cap from `details.max_qty` and continues building with the smaller tranche. On other rejections, halve once then stop building.
 
 ## API Response Shapes (verified live)
 
@@ -42,6 +42,8 @@ All endpoints under `https://api.predicted.gg/v1/` return JSON. Numeric fields a
 | `POST /orders` | `{order: {status, filled_qty, avg_fill_price, reason}, receipt: {...}}` |
 
 The bot's `getPositions`, `getOrders`, `getFills` unwrap `.items` (falling back to the raw value if it is already an array). All numeric fields are coerced before use. `placeOrder` checks the returned `order.status` and `filled_qty` so a rejected or cancelled zero-fill tranche triggers the half-size retry / stop behaviour.
+
+**Error handling**: `apiRequest` does **not** retry HTTP 4xx responses (only network errors and 5xx). The thrown error preserves `statusCode` and `responseBody` so callers can parse `volume_cap` rejections.
 
 ## Signal (Kraken 5m OHLC)
 
@@ -80,7 +82,17 @@ Below-par pays nothing (MPPM weight near zero); variance has option value so we 
 ## Sizing
 
 Build to **98% of equity notional** in the single best coin (max leverage the venue allows).  
-Tranches at coin cap, skip remainder < $150. On zero-fill rejection retry once at half size. 700 ms between orders.
+
+**Adaptive tranche sizing**: Each coin has a learned cap starting at its universe cap. When a buy is refused with `volume_cap` and `details.max_qty`, the bot computes `allowed notional = max_qty * lastPrice * 0.95` (using the signal's `lastClose`), sets that as the new learned cap, and **immediately continues building with the smaller tranche** instead of giving up. On other rejections, halve once as before.
+
+Parameters:
+- Max 120 tranches per build
+- Sleep 350 ms between orders
+- Stop when remaining < $150 or cash/equity target reached (98% of equity)
+
+For small coins (e.g., ALGO at ~$1,300 learned cap), building $98k takes ~75 tranches.
+
+**Flatten sells** use the same adaptive cap logic: parse `max_qty` on `volume_cap`, shrink chunk, continue until flat, up to 120 chunks.
 
 ## Exit / Lock / Stop Rules
 

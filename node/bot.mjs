@@ -43,11 +43,14 @@ const UNIVERSE = [
 ];
 
 const DUST_THRESHOLD = 5;
-const TRANCHE_SLEEP_MS = 700;
+const TRANCHE_SLEEP_MS = 350;
 const KRAKEN_SLEEP_MS = 350;
 const MIN_CANDLES = 160;
 const MIN_FILLS = 12;
 const FILL_ROUNDTRIP_NOTIONAL = 250;
+const MAX_TRANCHES = 120;
+const MIN_REMAINDER_NOTIONAL = 150;
+const TARGET_EQUIPMENT = 0.98; // 98% of equity
 
 // Entry thresholds
 const MOM_THRESHOLD = 2.8;
@@ -73,8 +76,9 @@ const COOLDOWN_MS = 12 * 60 * 1000;
 const MAX_ATTEMPTS = 5;
 const FLATTEN_BEFORE_SPLIT_MS = 25 * 60 * 1000;
 const MIN_SPLIT_MINUTES_FOR_ENTRY = 75;
-const MIN_REMAINDER_NOTIONAL = 150;
-const TARGET_EQUIPMENT = 0.98; // 98% of equity
+
+// Per-coin learned cap storage (starts at universe cap, adapts down on volume_cap refusals)
+const learnedCaps = new Map();
 
 // ============================================================
 // UTILITIES
@@ -107,8 +111,12 @@ function httpRequest(options, body = null, retries = 3) {
               resolve(data);
             }
           } else {
+            // Only retry on network errors (caught below) and 5xx responses
+            // Do NOT retry 4xx responses
             const err = new Error(`HTTP ${res.statusCode}: ${data}`);
-            if (n < retries) {
+            err.statusCode = res.statusCode;
+            err.responseBody = data;
+            if (res.statusCode >= 500 && n < retries) {
               log(`Request failed (${n + 1}/${retries}): ${err.message}, retrying...`);
               setTimeout(() => attempt(n + 1), 1000 * Math.pow(2, n));
             } else {
@@ -160,13 +168,6 @@ async function krakenRequest(pair) {
   return httpRequest(options);
 }
 
-function toNum(val) {
-  // Coerce numeric API strings to numbers
-  if (val === undefined || val === null || val === '') return 0;
-  const n = Number(val);
-  return isFinite(n) ? n : 0;
-}
-
 function loadState() {
   try {
     const data = fs.readFileSync(STATE_PATH, 'utf8');
@@ -181,11 +182,10 @@ function loadState() {
       coin: null,
       entryEquity: 0,
       cooldownUntil: 0,
-      target: 1000,
-      attemptStop: 320,
-      clientOrderSeq: 0,
-      seq: 0,
+      target: 460,
       lastLbFetch: 0,
+      attemptStop: 320,
+      orderSeq: 0,
     };
   }
 }
@@ -195,10 +195,14 @@ function saveState(state) {
 }
 
 function nextClientOrderId(state) {
-  state.clientOrderSeq = (state.clientOrderSeq ?? state.seq ?? 0) + 1;
-  state.seq = state.clientOrderSeq;
+  state.orderSeq += 1;
   saveState(state);
-  return `mf1.${RACE_COMMIT8}.${state.clientOrderSeq}`;
+  return `mf1.${RACE_COMMIT8}.${state.orderSeq}`;
+}
+
+function toNum(x) {
+  if (x === undefined || x === null) return 0;
+  return Number(x);
 }
 
 async function getAccount() {
@@ -361,6 +365,7 @@ async function fetchSignalForCoin(coin) {
     breakout,
     trend,
     atr: atrFrac,
+    lastClose,
   };
 }
 
@@ -430,6 +435,25 @@ function getNonDustPositions(positions) {
   return positions.filter(p => p.market_value > DUST_THRESHOLD);
 }
 
+// Get the universe cap for a symbol
+function getUniverseCap(symbol) {
+  const coin = UNIVERSE.find(c => c.symbol === symbol);
+  return coin?.cap || 3000;
+}
+
+// Get the learned cap for a symbol (starts at universe cap)
+function getLearnedCap(symbol) {
+  if (!learnedCaps.has(symbol)) {
+    learnedCaps.set(symbol, getUniverseCap(symbol));
+  }
+  return learnedCaps.get(symbol);
+}
+
+// Set the learned cap for a symbol
+function setLearnedCap(symbol, cap) {
+  learnedCaps.set(symbol, cap);
+}
+
 // ============================================================
 // FLATTEN
 // ============================================================
@@ -443,12 +467,12 @@ async function flattenPositions(state, reason) {
     const symbol = pos.symbol;
     const markPrice = pos.mark_price;
     const qty = pos.qty;
-    const coin = UNIVERSE.find(c => c.symbol === symbol);
-    const cap = coin?.cap || 3000;
     
     let remaining = qty;
-    while (remaining > 0) {
-      const chunkQty = Math.min(remaining, cap / markPrice);
+    let chunkCount = 0;
+    while (remaining > 0 && chunkCount < MAX_TRANCHES) {
+      const learnedCap = getLearnedCap(symbol);
+      const chunkQty = Math.min(remaining, learnedCap / markPrice);
       const clientOrderId = nextClientOrderId(state);
       try {
         const res = await placeOrder({
@@ -460,6 +484,25 @@ async function flattenPositions(state, reason) {
         const order = res.order;
         const status = order?.status;
         const filledQty = order?.filled_qty ?? 0;
+        
+        if (status === 'rejected' && order?.reason === 'volume_cap') {
+          // Parse max_qty from response body
+          let maxQty = null;
+          try {
+            const details = JSON.parse(res.receipt?.details || '{}');
+            maxQty = details.max_qty;
+          } catch {}
+          
+          if (maxQty !== null) {
+            // Update learned cap: allowed notional = max_qty * markPrice * 0.95
+            const newCap = maxQty * markPrice * 0.95;
+            setLearnedCap(symbol, newCap);
+            log(`Sell volume_cap: updated learned cap for ${symbol} to $${newCap.toFixed(2)}, retrying with smaller chunk`);
+            // Continue the loop with updated learned cap
+            continue;
+          }
+        }
+        
         if (status === 'rejected' || status === 'cancelled' || filledQty === 0) {
           log(`Sell order ${status || 'zero-fill'}: ${symbol} qty=${chunkQty.toFixed(8)} id=${clientOrderId}, retrying half-size...`);
           const halfQty = chunkQty / 2;
@@ -479,6 +522,7 @@ async function flattenPositions(state, reason) {
                 log(`Sell retry failed: ${retryStatus || 'zero-fill'}`);
               } else {
                 log(`Sell retry half-size filled: ${symbol} qty=${retryFilled.toFixed(8)} id=${retryId}`);
+                remaining -= retryFilled;
               }
             } catch (e2) {
               log(`Sell retry error: ${e2.message}`);
@@ -486,9 +530,23 @@ async function flattenPositions(state, reason) {
           }
         } else {
           log(`Sell order placed: ${symbol} qty=${chunkQty.toFixed(8)} filled=${filledQty.toFixed(8)} id=${clientOrderId}`);
+          remaining -= filledQty;
         }
       } catch (e) {
         log(`Sell order error: ${e.message}`);
+        // Check if it's a volume_cap error with response body
+        if (e.statusCode === 422 && e.responseBody) {
+          try {
+            const errData = JSON.parse(e.responseBody);
+            if (errData.reason === 'volume_cap' && errData.details?.max_qty !== undefined) {
+              const maxQty = errData.details.max_qty;
+              const newCap = maxQty * markPrice * 0.95;
+              setLearnedCap(symbol, newCap);
+              log(`Sell volume_cap (exception): updated learned cap for ${symbol} to $${newCap.toFixed(2)}, retrying with smaller chunk`);
+              continue;
+            }
+          } catch {}
+        }
         // retry once at half size
         const halfQty = chunkQty / 2;
         if (halfQty > 0.00001) {
@@ -507,36 +565,49 @@ async function flattenPositions(state, reason) {
               log(`Sell retry failed: ${retryStatus || 'zero-fill'}`);
             } else {
               log(`Sell retry half-size filled: ${symbol} qty=${retryFilled.toFixed(8)} id=${retryId}`);
+              remaining -= retryFilled;
             }
           } catch (e2) {
             log(`Sell retry error: ${e2.message}`);
           }
         }
       }
-      remaining -= chunkQty;
+      chunkCount++;
       await sleep(TRANCHE_SLEEP_MS);
+    }
+    
+    if (remaining > 0) {
+      log(`Flatten incomplete for ${symbol}, remaining qty: ${remaining.toFixed(8)}`);
     }
   }
 }
 
 // ============================================================
-// ENTRY BUILDING
+// BUILD POSITION
 // ============================================================
 
 async function buildPosition(state, symbol, equity) {
-  const coin = UNIVERSE.find(c => c.symbol === symbol);
-  if (!coin) return false;
-  
   const targetNotional = equity * TARGET_EQUIPMENT;
+  log(`Building position for ${symbol}: target notional $${targetNotional.toFixed(2)}`);
+  
+  // Find the signal to get lastClose
+  const signals = await fetchAllSignals();
+  const signal = signals.find(s => s.symbol === symbol);
+  const lastClose = signal?.lastClose;
+  
+  if (!lastClose) {
+    log(`Warning: no lastClose for ${symbol}, using universe cap only`);
+  }
+  
   let remaining = targetNotional;
-  const cap = coin.cap;
-  
-  log(`Building position: ${symbol} targetNotional=${targetNotional.toFixed(2)} cap=${cap}`);
-  
+  let trancheCount = 0;
   let anyBuyFilled = false;
-  while (remaining >= MIN_REMAINDER_NOTIONAL && !anyBuyFilled) {
-    const tranche = Math.min(remaining, cap);
+  
+  while (remaining >= MIN_REMAINDER_NOTIONAL && trancheCount < MAX_TRANCHES) {
+    const learnedCap = getLearnedCap(symbol);
+    const tranche = Math.min(remaining, learnedCap);
     const clientOrderId = nextClientOrderId(state);
+    
     try {
       const res = await placeOrder({
         client_order_id: clientOrderId,
@@ -547,6 +618,25 @@ async function buildPosition(state, symbol, equity) {
       const order = res.order;
       const status = order?.status;
       const filledQty = order?.filled_qty ?? 0;
+      
+      if (status === 'rejected' && order?.reason === 'volume_cap') {
+        // Parse max_qty from response
+        let maxQty = null;
+        try {
+          const details = JSON.parse(res.receipt?.details || '{}');
+          maxQty = details.max_qty;
+        } catch {}
+        
+        if (maxQty !== null && lastClose) {
+          // Update learned cap: allowed notional = max_qty * lastClose * 0.95
+          const newCap = maxQty * lastClose * 0.95;
+          setLearnedCap(symbol, newCap);
+          log(`Buy volume_cap: updated learned cap for ${symbol} to $${newCap.toFixed(2)}, continuing with smaller tranche`);
+          // Continue the loop with updated learned cap
+          continue;
+        }
+      }
+      
       if (status === 'rejected' || status === 'cancelled' || filledQty === 0) {
         log(`Buy order ${status || 'zero-fill'}: ${symbol} notional=${tranche.toFixed(2)} id=${clientOrderId}, retrying half-size...`);
         const halfTranche = tranche / 2;
@@ -583,6 +673,19 @@ async function buildPosition(state, symbol, equity) {
       }
     } catch (e) {
       log(`Buy order error: ${e.message}`);
+      // Check if it's a volume_cap error with response body
+      if (e.statusCode === 422 && e.responseBody) {
+        try {
+          const errData = JSON.parse(e.responseBody);
+          if (errData.reason === 'volume_cap' && errData.details?.max_qty !== undefined && lastClose) {
+            const maxQty = errData.details.max_qty;
+            const newCap = maxQty * lastClose * 0.95;
+            setLearnedCap(symbol, newCap);
+            log(`Buy volume_cap (exception): updated learned cap for ${symbol} to $${newCap.toFixed(2)}, continuing with smaller tranche`);
+            continue;
+          }
+        } catch {}
+      }
       // retry once at half size
       const halfTranche = tranche / 2;
       if (halfTranche >= MIN_REMAINDER_NOTIONAL) {
@@ -612,6 +715,7 @@ async function buildPosition(state, symbol, equity) {
         break;
       }
     }
+    trancheCount++;
     await sleep(TRANCHE_SLEEP_MS);
   }
   
@@ -852,62 +956,77 @@ async function main() {
     // Log tick
     log(`Tick: equity=${equity.toFixed(2)} splitProfit=${splitProfit.toFixed(2)} exposure=${exposure.toFixed(2)} coin=${state.coin || 'none'} attempts=${state.attempts} locked=${state.locked} minsLeft=${minsLeft.toFixed(1)}`);
     
-    // Locked split: just monitor
+    // Locked split: no new entries, flatten residual
     if (state.locked) {
-      log(`Split ${splitIdx} locked, waiting for next split`);
+      const inPosition = positions.some(p => p.market_value > DUST_THRESHOLD);
+      if (inPosition) {
+        log('Locked split but residual position detected, flattening');
+        await flattenPositions(state, 'locked split residual');
+      }
       await sleep(POLL_SEC * 1000);
       continue;
     }
     
-    // In cooldown
+    // Cooldown check
     if (now < state.cooldownUntil) {
-      log(`In cooldown, ${((state.cooldownUntil - now) / 60000).toFixed(1)} min remaining`);
+      log(`In cooldown, ${((state.cooldownUntil - now) / 60000).toFixed(1)} min left`);
       await sleep(POLL_SEC * 1000);
       continue;
     }
     
-    // Check exits if in position
-    const currentPos = positions.find(p => p.symbol === state.coin && p.market_value > DUST_THRESHOLD);
-    if (currentPos && state.coin) {
+    // In position: monitor exits
+    if (state.coin) {
+      const positions = await getPositions();
+      const currentPos = positions.find(p => p.symbol === state.coin && p.market_value > DUST_THRESHOLD);
+      
       // Update peak profit
       if (attemptProfit > state.peakProfit) {
         state.peakProfit = attemptProfit;
         saveState(state);
       }
       
-      const giveback = state.peakProfit - attemptProfit;
-      const givebackThreshold = Math.max(GIVEBACK_MIN, GIVEBACK_MULT * state.peakProfit);
-      
-      // Exit: target reached -> lock
-      if (splitProfit >= state.target) {
-        log(`Target reached: splitProfit=${splitProfit.toFixed(2)} >= target=${state.target}, locking split`);
-        await flattenPositions(state, 'target reached');
-        state.locked = true;
-        saveState(state);
-        await sleep(POLL_SEC * 1000);
-        continue;
-      }
-      
-      // Exit: attempt stop loss (ATR-scaled)
-      const attemptStop = state.attemptStop ?? STOP_LOSS_ATTEMPT * -1; // fallback for legacy
-      if (attemptProfit <= -attemptStop) {
-        log(`Attempt stop loss: attemptProfit=${attemptProfit.toFixed(2)} <= -${attemptStop.toFixed(2)} (atrStop=${attemptStop.toFixed(2)})`);
-        await flattenPositions(state, 'attempt stop loss');
+      // Exit: attempt stop loss
+      if (attemptProfit <= -state.attemptStop) {
+        log(`Attempt stop hit: attemptProfit=${attemptProfit.toFixed(2)} <= -${state.attemptStop}`);
+        await flattenPositions(state, 'attempt stop');
         state.cooldownUntil = now + COOLDOWN_MS;
         state.coin = null;
         state.entryEquity = 0;
         state.peakProfit = 0;
-        state.attemptStop = 320; // reset for next attempt
         saveState(state);
         await sleep(POLL_SEC * 1000);
         continue;
       }
       
       // Exit: giveback from peak
-      if (state.peakProfit >= PEAK_PROFIT_TRIGGER && giveback >= givebackThreshold) {
-        log(`Giveback exit: peak=${state.peakProfit.toFixed(2)} giveback=${giveback.toFixed(2)} threshold=${givebackThreshold.toFixed(2)}`);
-        await flattenPositions(state, 'giveback from peak');
-        // Check if banked profit warrants lock
+      if (state.peakProfit >= PEAK_PROFIT_TRIGGER) {
+        const giveback = state.peakProfit - attemptProfit;
+        const givebackThreshold = Math.max(GIVEBACK_MIN, GIVEBACK_MULT * state.peakProfit);
+        if (giveback >= givebackThreshold) {
+          log(`Giveback triggered: peak=${state.peakProfit.toFixed(2)} giveback=${giveback.toFixed(2)} >= ${givebackThreshold.toFixed(2)}`);
+          await flattenPositions(state, 'giveback');
+          // After flatten, re-read account to see banked profit
+          const freshAccount = await getAccount();
+          const freshSplitProfit = freshAccount.equity - state.splitStartEquity;
+          if (freshSplitProfit >= TARGET_LOCK_RATIO * state.target) {
+            log(`Banked profit ${freshSplitProfit.toFixed(2)} >= ${TARGET_LOCK_RATIO * state.target}, locking split`);
+            state.locked = true;
+          } else {
+            state.cooldownUntil = now + COOLDOWN_MS;
+          }
+          state.coin = null;
+          state.entryEquity = 0;
+          state.peakProfit = 0;
+          saveState(state);
+          await sleep(POLL_SEC * 1000);
+          continue;
+        }
+      }
+      
+      // Exit: target reached -> lock
+      if (splitProfit >= state.target) {
+        log(`Target reached: splitProfit=${splitProfit.toFixed(2)} >= ${state.target}`);
+        await flattenPositions(state, 'target reached');
         const freshAccount = await getAccount();
         const freshSplitProfit = freshAccount.equity - state.splitStartEquity;
         if (freshSplitProfit >= TARGET_LOCK_RATIO * state.target) {
