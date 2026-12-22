@@ -185,6 +185,7 @@ function loadState() {
       attemptStop: 320,
       clientOrderSeq: 0,
       seq: 0,
+      lastLbFetch: 0,
     };
   }
 }
@@ -307,34 +308,49 @@ function computeATR(candles, period = 14) {
   }
   return trSum / period;
 }
-
 async function fetchSignalForCoin(coin) {
   const data = await krakenRequest(coin.pair);
   const candles = parseKrakenOHLC(data, coin.pair);
   if (!candles || candles.length < MIN_CANDLES) return null;
   
   const closes = candles.map(c => c.close);
+  const highs = candles.map(c => c.high);
+  const lows = candles.map(c => c.low);
   const volumes = candles.map(c => c.volume);
   
-  const ema10 = computeEMA(closes, 10);
-  const ema20 = computeEMA(closes, 20);
-  const ema50 = computeEMA(closes, 50);
-  const ema100 = computeEMA(closes, 100);
+  const n = closes.length;
+  const lastClose = closes[n - 1];
   
-  if (!ema10 || !ema20 || !ema50 || !ema100) return null;
+  // Returns over 12, 48, 144 bars
+  const r1 = (lastClose - closes[n - 13]) / closes[n - 13];      // 12-bar return
+  const r4 = (lastClose - closes[n - 49]) / closes[n - 49];      // 48-bar return
+  const r12 = (lastClose - closes[n - 145]) / closes[n - 145];   // 144-bar return
   
-  const mom = (closes[closes.length - 1] - closes[closes.length - 5]) / closes[closes.length - 5] * 100;
-  const r1 = (closes[closes.length - 1] - closes[closes.length - 2]) / closes[closes.length - 2];
-  const r4 = (closes[closes.length - 1] - closes[closes.length - 5]) / closes[closes.length - 5];
-  
-  const volAvg5 = volumes.slice(-5).reduce((a, b) => a + b, 0) / 5;
-  const volAvg20 = volumes.slice(-20).reduce((a, b) => a + b, 0) / 20;
-  const volSurge = volAvg5 / volAvg20 - 1;
-  
-  const breakout = closes[closes.length - 1] > Math.max(...closes.slice(-20, -1));
-  const trend = (ema10 - ema100) / ema100;
-  
+  // ATR14 as fraction of last price
   const atr = computeATR(candles, 14);
+  const atrFrac = (atr !== null && lastClose > 0) ? atr / lastClose : 0;
+  
+  // trend = lastClose / EMA48(last 96 closes) - 1
+  const ema48_96 = computeEMA(closes.slice(-96), 48);
+  const trend = (ema48_96 && ema48_96 > 0) ? lastClose / ema48_96 - 1 : 0;
+  
+  // breakout = lastClose >= 0.9985 * max high of previous 48 bars (excluding last bar)
+  const maxHighPrev48 = Math.max(...highs.slice(n - 49, n - 1));
+  const breakout = lastClose >= 0.9985 * maxHighPrev48;
+  
+  // volSurge = mean volume last 12 bars / mean volume prior 48 bars
+  const volLast12 = volumes.slice(-12).reduce((a, b) => a + b, 0) / 12;
+  const volPrior48 = volumes.slice(-60, -12).reduce((a, b) => a + b, 0) / 48;
+  const volSurge = (volPrior48 > 0) ? volLast12 / volPrior48 : 0;
+  
+  // mom = 2.2*r1/(atr*sqrt(12)) + 1.6*r4/(atr*sqrt(48)) + 1.0*r12/(atr*sqrt(144)) + 0.25*trend/atr, guarding atr>0
+  let mom = 0;
+  if (atrFrac > 0) {
+    mom = 2.2 * r1 / (atrFrac * Math.sqrt(12)) +
+          1.6 * r4 / (atrFrac * Math.sqrt(48)) +
+          1.0 * r12 / (atrFrac * Math.sqrt(144)) +
+          0.25 * trend / atrFrac;
+  }
   
   return {
     symbol: coin.symbol,
@@ -344,7 +360,7 @@ async function fetchSignalForCoin(coin) {
     volSurge,
     breakout,
     trend,
-    atr: atr ?? 0,
+    atr: atrFrac,
   };
 }
 
@@ -704,20 +720,33 @@ async function ensureFillsAndTagging(state) {
 }
 
 // ============================================================
+// MAIN LOOP
+// ============================================================
 // LEADERBOARD TARGET
 // ============================================================
 
 async function fetchTarget(state) {
+  const now = Date.now();
+  // Only refetch at most every 10 minutes (600,000 ms)
+  if (state.lastLbFetch && now - state.lastLbFetch < 10 * 60 * 1000) {
+    return;
+  }
+  
   try {
     const res = await httpsGet(LEADERBOARD_URL);
     const data = JSON.parse(res);
     if (data.entries && data.entries.length > 0) {
       const top = data.entries[0];
-      const target = top.score ?? 1000;
+      const topProfit = top.values?.raw_profit_usd ?? 0;
+      const target = Math.min(1200, Math.max(460, topProfit / 2 + 160));
       if (target !== state.target) {
         state.target = target;
+        state.lastLbFetch = now;
         saveState(state);
-        log(`Target updated from leaderboard: ${target}`);
+        log(`Target updated from leaderboard: topProfit=${topProfit.toFixed(2)}, target=${target}`);
+      } else {
+        state.lastLbFetch = now;
+        saveState(state);
       }
     }
   } catch (e) {
@@ -735,8 +764,6 @@ function httpsGet(url) {
   });
 }
 
-// ============================================================
-// MAIN LOOP
 // ============================================================
 
 async function main() {
