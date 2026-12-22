@@ -29,6 +29,20 @@ A losing split is punished exponentially; balanced profit in both splits beats t
 
 Orders are built in tranches at the coin cap; on rejection halve once then stop building.
 
+## API Response Shapes (verified live)
+
+All endpoints under `https://api.predicted.gg/v1/` return JSON. Numeric fields are **strings** (e.g., `"100000"`, `"0.1234"`). Coerce with `Number(...)` before arithmetic.
+
+| Endpoint | Response Shape |
+|----------|----------------|
+| `GET /account` | `{equity: "100000", ...}` |
+| `GET /positions` | `{as_of: "...", items: [{symbol, qty, mark_price, market_value, ...}]}` — also accepts raw array `[...]` |
+| `GET /orders` | `{items: [...], has_more: true}` — each order has `status`, `filled_qty`, `avg_fill_price`, `fees`, `notional`, `qty` |
+| `GET /fills` | `{items: [...], has_more: true}` — each fill has `qty`, `price`, `fees`, `notional` |
+| `POST /orders` | `{order: {status, filled_qty, avg_fill_price, reason}, receipt: {...}}` |
+
+The bot's `getPositions`, `getOrders`, `getFills` unwrap `.items` (falling back to the raw value if it is already an array). All numeric fields are coerced before use. `placeOrder` checks the returned `order.status` and `filled_qty` so a rejected or cancelled zero-fill tranche triggers the half-size retry / stop behaviour.
+
 ## Signal (Kraken 5m OHLC)
 
 Universe: 15 coins (BTC, ETH, SOL, XRP, DOGE, ADA, LINK, AVAX, SUI, LTC, ALGO, HYPE, ZEC, XLM, TRX).

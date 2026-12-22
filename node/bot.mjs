@@ -214,20 +214,61 @@ function nextClientOrderId(state) {
 // API WRAPPERS
 // ============================================================
 
+function unwrapItems(response) {
+  // API returns {items: [...], has_more} or just [...] for positions
+  if (Array.isArray(response)) return response;
+  if (response && Array.isArray(response.items)) return response.items;
+  return [];
+}
+
+function toNum(val) {
+  // Coerce numeric API strings to numbers
+  if (val === undefined || val === null || val === '') return 0;
+  const n = Number(val);
+  return isFinite(n) ? n : 0;
+}
+
 async function getAccount() {
-  return apiRequest('GET', '/account');
+  const res = await apiRequest('GET', '/account');
+  // equity is a string, coerce
+  return { ...res, equity: toNum(res.equity) };
 }
 
 async function getPositions() {
-  return apiRequest('GET', '/positions');
+  const res = await apiRequest('GET', '/positions');
+  const items = unwrapItems(res);
+  // Coerce numeric fields in each position
+  return items.map(p => ({
+    ...p,
+    qty: toNum(p.qty),
+    mark_price: toNum(p.mark_price),
+    market_value: toNum(p.market_value),
+  }));
 }
 
 async function getOrders(limit = 200) {
-  return apiRequest('GET', `/orders?limit=${limit}`);
+  const res = await apiRequest('GET', `/orders?limit=${limit}`);
+  const items = unwrapItems(res);
+  return items.map(o => ({
+    ...o,
+    filled_qty: toNum(o.filled_qty),
+    avg_fill_price: toNum(o.avg_fill_price),
+    fees: toNum(o.fees),
+    notional: toNum(o.notional),
+    qty: toNum(o.qty),
+  }));
 }
 
 async function getFills(limit = 200) {
-  return apiRequest('GET', `/fills?limit=${limit}`);
+  const res = await apiRequest('GET', `/fills?limit=${limit}`);
+  const items = unwrapItems(res);
+  return items.map(f => ({
+    ...f,
+    qty: toNum(f.qty),
+    price: toNum(f.price),
+    fees: toNum(f.fees),
+    notional: toNum(f.notional),
+  }));
 }
 
 async function placeOrder(params) {
@@ -243,7 +284,14 @@ async function placeOrder(params) {
   if (notional !== undefined) body.notional = notional.toFixed(2);
   if (qty !== undefined) body.qty = qty;
   if (limit_price !== undefined) body.limit_price = limit_price;
-  return apiRequest('POST', '/orders', body);
+  const res = await apiRequest('POST', '/orders', body);
+  // Response: {order:{status, filled_qty, avg_fill_price, reason}, receipt:{...}}
+  // Coerce numeric fields in order
+  if (res.order) {
+    res.order.filled_qty = toNum(res.order.filled_qty);
+    res.order.avg_fill_price = toNum(res.order.avg_fill_price);
+  }
+  return res;
 }
 
 // ============================================================
@@ -453,29 +501,65 @@ async function flattenPositions(state, reason) {
       const chunkQty = Math.min(remaining, cap / markPrice);
       const clientOrderId = nextClientOrderId(state);
       try {
-        await placeOrder({
+        const res = await placeOrder({
           client_order_id: clientOrderId,
           symbol,
           side: 'sell',
           qty: chunkQty.toFixed(8),
         });
-        log(`Sell order placed: ${symbol} qty=${chunkQty.toFixed(8)} id=${clientOrderId}`);
+        const order = res.order;
+        const status = order?.status;
+        const filledQty = order?.filled_qty ?? 0;
+        if (status === 'rejected' || status === 'cancelled' || filledQty === 0) {
+          log(`Sell order ${status || 'zero-fill'}: ${symbol} qty=${chunkQty.toFixed(8)} id=${clientOrderId}, retrying half-size...`);
+          const halfQty = chunkQty / 2;
+          if (halfQty > 0.00001) {
+            const retryId = nextClientOrderId(state);
+            try {
+              const retryRes = await placeOrder({
+                client_order_id: retryId,
+                symbol,
+                side: 'sell',
+                qty: halfQty.toFixed(8),
+              });
+              const retryOrder = retryRes.order;
+              const retryStatus = retryOrder?.status;
+              const retryFilled = retryOrder?.filled_qty ?? 0;
+              if (retryStatus === 'rejected' || retryStatus === 'cancelled' || retryFilled === 0) {
+                log(`Sell retry failed: ${retryStatus || 'zero-fill'}`);
+              } else {
+                log(`Sell retry half-size filled: ${symbol} qty=${retryFilled.toFixed(8)} id=${retryId}`);
+              }
+            } catch (e2) {
+              log(`Sell retry error: ${e2.message}`);
+            }
+          }
+        } else {
+          log(`Sell order placed: ${symbol} qty=${chunkQty.toFixed(8)} filled=${filledQty.toFixed(8)} id=${clientOrderId}`);
+        }
       } catch (e) {
-        log(`Sell order failed: ${e.message}`);
+        log(`Sell order error: ${e.message}`);
         // retry once at half size
         const halfQty = chunkQty / 2;
         if (halfQty > 0.00001) {
           const retryId = nextClientOrderId(state);
           try {
-            await placeOrder({
+            const retryRes = await placeOrder({
               client_order_id: retryId,
               symbol,
               side: 'sell',
               qty: halfQty.toFixed(8),
             });
-            log(`Sell retry half-size: ${symbol} qty=${halfQty.toFixed(8)} id=${retryId}`);
+            const retryOrder = retryRes.order;
+            const retryStatus = retryOrder?.status;
+            const retryFilled = retryOrder?.filled_qty ?? 0;
+            if (retryStatus === 'rejected' || retryStatus === 'cancelled' || retryFilled === 0) {
+              log(`Sell retry failed: ${retryStatus || 'zero-fill'}`);
+            } else {
+              log(`Sell retry half-size filled: ${symbol} qty=${retryFilled.toFixed(8)} id=${retryId}`);
+            }
           } catch (e2) {
-            log(`Sell retry failed: ${e2.message}`);
+            log(`Sell retry error: ${e2.message}`);
           }
         }
       }
@@ -503,31 +587,71 @@ async function buildPosition(state, symbol, equity) {
     const tranche = Math.min(remaining, cap);
     const clientOrderId = nextClientOrderId(state);
     try {
-      await placeOrder({
+      const res = await placeOrder({
         client_order_id: clientOrderId,
         symbol,
         side: 'buy',
         notional: tranche.toFixed(2),
       });
-      log(`Buy order placed: ${symbol} notional=${tranche.toFixed(2)} id=${clientOrderId}`);
-      remaining -= tranche;
+      const order = res.order;
+      const status = order?.status;
+      const filledQty = order?.filled_qty ?? 0;
+      if (status === 'rejected' || status === 'cancelled' || filledQty === 0) {
+        log(`Buy order ${status || 'zero-fill'}: ${symbol} notional=${tranche.toFixed(2)} id=${clientOrderId}, retrying half-size...`);
+        const halfTranche = tranche / 2;
+        if (halfTranche >= MIN_REMAINDER_NOTIONAL) {
+          const retryId = nextClientOrderId(state);
+          try {
+            const retryRes = await placeOrder({
+              client_order_id: retryId,
+              symbol,
+              side: 'buy',
+              notional: halfTranche.toFixed(2),
+            });
+            const retryOrder = retryRes.order;
+            const retryStatus = retryOrder?.status;
+            const retryFilled = retryOrder?.filled_qty ?? 0;
+            if (retryStatus === 'rejected' || retryStatus === 'cancelled' || retryFilled === 0) {
+              log(`Buy retry failed: ${retryStatus || 'zero-fill'}`);
+            } else {
+              log(`Buy retry half-size filled: ${symbol} notional=${halfTranche.toFixed(2)} filled_qty=${retryFilled.toFixed(8)} id=${retryId}`);
+              remaining -= halfTranche;
+            }
+          } catch (e2) {
+            log(`Buy retry error: ${e2.message}`);
+            break;
+          }
+        } else {
+          break;
+        }
+      } else {
+        log(`Buy order placed: ${symbol} notional=${tranche.toFixed(2)} filled_qty=${filledQty.toFixed(8)} id=${clientOrderId}`);
+        remaining -= tranche;
+      }
     } catch (e) {
-      log(`Buy order failed: ${e.message}`);
+      log(`Buy order error: ${e.message}`);
       // retry once at half size
       const halfTranche = tranche / 2;
       if (halfTranche >= MIN_REMAINDER_NOTIONAL) {
         const retryId = nextClientOrderId(state);
         try {
-          await placeOrder({
+          const retryRes = await placeOrder({
             client_order_id: retryId,
             symbol,
             side: 'buy',
             notional: halfTranche.toFixed(2),
           });
-          log(`Buy retry half-size: ${symbol} notional=${halfTranche.toFixed(2)} id=${retryId}`);
-          remaining -= halfTranche;
+          const retryOrder = retryRes.order;
+          const retryStatus = retryOrder?.status;
+          const retryFilled = retryOrder?.filled_qty ?? 0;
+          if (retryStatus === 'rejected' || retryStatus === 'cancelled' || retryFilled === 0) {
+            log(`Buy retry failed: ${retryStatus || 'zero-fill'}`);
+          } else {
+            log(`Buy retry half-size filled: ${symbol} notional=${halfTranche.toFixed(2)} filled_qty=${retryFilled.toFixed(8)} id=${retryId}`);
+            remaining -= halfTranche;
+          }
         } catch (e2) {
-          log(`Buy retry failed: ${e2.message}`);
+          log(`Buy retry error: ${e2.message}`);
           break;
         }
       } else {
