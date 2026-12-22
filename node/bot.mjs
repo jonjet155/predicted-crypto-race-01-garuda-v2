@@ -41,20 +41,20 @@ const UNIVERSE = [
 ];
 
 const DUST_THRESHOLD = 5;
-const TRANCHE_SLEEP_MS = 2500; // DCA pace copied from live #1: small tranches avoid the per-minute volume cap
+const TRANCHE_SLEEP_MS = 1500; // DCA pace copied from live #1: small tranches avoid the per-minute volume cap
 const FLATTEN_SLEEP_MS = 800;
-const DCA_TRANCHE_MAX = 650; // top-3 pattern: avg tranche 328-686, build fast
+const DCA_TRANCHE_MAX = 900; // top-3 pattern: avg tranche 328-686, build fast
 const KRAKEN_SLEEP_MS = 350;
 const MIN_CANDLES = 160;
 const MIN_FILLS = 12;
 const FILL_ROUNDTRIP_NOTIONAL = 250;
 const MAX_TRANCHES = 500;
 const MIN_REMAINDER_NOTIONAL = 50;
-const TARGET_EQUIPMENT = 0.95; // John lesson from race 02 final: profit sebanyak mungkin, concentrate jumpy altcoin
+const TARGET_EQUIPMENT = 0.98; // ALL IN chasing #1 (John) // John lesson from race 02 final: profit sebanyak mungkin, concentrate jumpy altcoin
 
 // Entry thresholds
-const MOM_THRESHOLD = 2.8;
-const R1_THRESHOLD = 0.0025;
+const MOM_THRESHOLD = 1.0;
+const R1_THRESHOLD = 0.001;
 const VOL_SURGE_THRESHOLD = 0.55;
 const MOM_THRESHOLD_LOW = 2.2;
 const R1_THRESHOLD_LOW = 0.0018;
@@ -1113,7 +1113,7 @@ async function main() {
       // DCA top-up: keep accumulating toward target while attempt is healthy
       const exposureNow = currentPos ? currentPos.market_value : 0;
       const topUpDue = !state.lastTopUp || (now - state.lastTopUp > 2 * 60 * 1000);
-      if (exposureNow < 0.90 * equity && attemptProfit > -0.6 * state.attemptStop && minsLeft > 90 && topUpDue) {
+      if (exposureNow < 0.95 * equity && attemptProfit > -0.6 * state.attemptStop && minsLeft > 90 && topUpDue) {
         log(`DCA top-up ${state.coin}: exposure ${exposureNow.toFixed(2)} < 36% equity, attemptProfit=${attemptProfit.toFixed(2)}`);
         state.lastTopUp = now;
         saveState(state);
