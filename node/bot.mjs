@@ -138,6 +138,7 @@ function httpRequest(options, body = null, retries = 3) {
           reject(err);
         }
       });
+      req.setTimeout(15000, () => req.destroy(new Error('request timeout 15s')));
       if (body) req.write(JSON.stringify(body));
       req.end();
     };
@@ -917,11 +918,13 @@ async function fetchTarget(state) {
 
 function httpsGet(url) {
   return new Promise((resolve, reject) => {
-    https.get(url, (res) => {
+    const req = https.get(url, (res) => {
       let data = '';
       res.on('data', chunk => data += chunk);
       res.on('end', () => resolve(data));
-    }).on('error', reject);
+    });
+    req.setTimeout(15000, () => req.destroy(new Error('request timeout 15s')));
+    req.on('error', reject);
   });
 }
 
