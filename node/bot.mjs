@@ -25,8 +25,6 @@ const SPLIT_ENDS = [
 ];
 
 const UNIVERSE = [
-  { symbol: 'BTC-USD', pair: 'XBTUSD', cap: 9500 },
-  { symbol: 'ETH-USD', pair: 'ETHUSD', cap: 7000 },
   { symbol: 'SOL-USD', pair: 'SOLUSD', cap: 4500 },
   { symbol: 'XRP-USD', pair: 'XRPUSD', cap: 4000 },
   { symbol: 'DOGE-USD', pair: 'DOGEUSD', cap: 4000 },
