@@ -84,7 +84,7 @@ const learnedCaps = new Map();
 
 // Per-coin blocked tracking (when learned cap falls below $600)
 const blockedCoins = new Map();
-const BLOCKED_CAP_FLOOR = 80; // DCA tranches adapt down; only truly illiquid coins block
+const BLOCKED_CAP_FLOOR = 25; // DCA tranches adapt down; only truly illiquid coins block
 const BLOCKED_DURATION_MS = 45 * 60 * 1000;
 
 // ============================================================
@@ -530,7 +530,7 @@ async function flattenPositions(state, reason) {
           }
         }
         
-        if (status === 'rejected' || status === 'cancelled' || filledQty === 0) {
+        if (status === 'rejected' || status === 'cancelled' || (filledQty === 0 && status !== 'accepted')) {
           log(`Sell order ${status || 'zero-fill'}: ${symbol} qty=${chunkQty.toFixed(8)} id=${clientOrderId}, retrying half-size...`);
           const halfQty = chunkQty / 2;
           if (halfQty > 0.00001) {
@@ -545,7 +545,7 @@ async function flattenPositions(state, reason) {
               const retryOrder = retryRes.order;
               const retryStatus = retryOrder?.status;
               const retryFilled = retryOrder?.filled_qty ?? 0;
-              if (retryStatus === 'rejected' || retryStatus === 'cancelled' || retryFilled === 0) {
+              if (retryStatus === 'rejected' || retryStatus === 'cancelled' || (retryFilled === 0 && retryStatus !== 'accepted')) {
                 log(`Sell retry failed: ${retryStatus || 'zero-fill'}`);
               } else {
                 log(`Sell retry half-size filled: ${symbol} qty=${retryFilled.toFixed(8)} id=${retryId}`);
@@ -590,7 +590,7 @@ async function flattenPositions(state, reason) {
             const retryOrder = retryRes.order;
             const retryStatus = retryOrder?.status;
             const retryFilled = retryOrder?.filled_qty ?? 0;
-            if (retryStatus === 'rejected' || retryStatus === 'cancelled' || retryFilled === 0) {
+            if (retryStatus === 'rejected' || retryStatus === 'cancelled' || (retryFilled === 0 && retryStatus !== 'accepted')) {
               log(`Sell retry failed: ${retryStatus || 'zero-fill'}`);
             } else {
               log(`Sell retry half-size filled: ${symbol} qty=${retryFilled.toFixed(8)} id=${retryId}`);
@@ -646,7 +646,7 @@ async function buildPosition(state, symbol, equity) {
   
   while (remaining >= MIN_REMAINDER_NOTIONAL && trancheCount < MAX_TRANCHES) {
     const learnedCap = getLearnedCap(symbol);
-    const tranche = Math.min(remaining, learnedCap, DCA_TRANCHE_MAX);
+    const tranche = Math.min(remaining, Math.max(learnedCap, 60), DCA_TRANCHE_MAX); // cap fluctuates per minute; floor tranche at $60 like live #1
     const clientOrderId = nextClientOrderId(state);
     
     try {
@@ -681,7 +681,7 @@ async function buildPosition(state, symbol, equity) {
         }
       }
       
-      if (status === 'rejected' || status === 'cancelled' || filledQty === 0) {
+      if (status === 'rejected' || status === 'cancelled' || (filledQty === 0 && status !== 'accepted')) {
         log(`Buy order ${status || 'zero-fill'}: ${symbol} notional=${tranche.toFixed(2)} id=${clientOrderId}, retrying half-size...`);
         const halfTranche = tranche / 2;
         if (halfTranche >= MIN_REMAINDER_NOTIONAL) {
@@ -696,7 +696,7 @@ async function buildPosition(state, symbol, equity) {
             const retryOrder = retryRes.order;
             const retryStatus = retryOrder?.status;
             const retryFilled = retryOrder?.filled_qty ?? 0;
-            if (retryStatus === 'rejected' || retryStatus === 'cancelled' || retryFilled === 0) {
+            if (retryStatus === 'rejected' || retryStatus === 'cancelled' || (retryFilled === 0 && retryStatus !== 'accepted')) {
               log(`Buy retry failed: ${retryStatus || 'zero-fill'}`);
             } else {
               log(`Buy retry half-size filled: ${symbol} notional=${halfTranche.toFixed(2)} filled_qty=${retryFilled.toFixed(8)} id=${retryId}`);
@@ -746,7 +746,7 @@ async function buildPosition(state, symbol, equity) {
           const retryOrder = retryRes.order;
           const retryStatus = retryOrder?.status;
           const retryFilled = retryOrder?.filled_qty ?? 0;
-          if (retryStatus === 'rejected' || retryStatus === 'cancelled' || retryFilled === 0) {
+          if (retryStatus === 'rejected' || retryStatus === 'cancelled' || (retryFilled === 0 && retryStatus !== 'accepted')) {
             log(`Buy retry failed: ${retryStatus || 'zero-fill'}`);
           } else {
             log(`Buy retry half-size filled: ${symbol} notional=${halfTranche.toFixed(2)} filled_qty=${retryFilled.toFixed(8)} id=${retryId}`);
