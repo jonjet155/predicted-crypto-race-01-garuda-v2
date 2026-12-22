@@ -45,6 +45,8 @@ The bot's `getPositions`, `getOrders`, `getFills` unwrap `.items` (falling back 
 
 **Error handling**: `apiRequest` does **not** retry HTTP 4xx responses (only network errors and 5xx). The thrown error preserves `statusCode` and `responseBody` so callers can parse `volume_cap` rejections.
 
+**Refusal parsing fix**: The live refusal body is `{code:'order_refused', details:{max_qty:'500', reason:'volume_cap'}, message:'...'}`. The bot now correctly parses `reason` and `max_qty` from `errData.details` (falling back to `errData.reason`) in both buy and flatten paths, fixing the bug where `errData.reason` was checked instead of `errData.details.reason`.
+
 ## Signal (Kraken 5m OHLC)
 
 Universe: 15 coins (BTC, ETH, SOL, XRP, DOGE, ADA, LINK, AVAX, SUI, LTC, ALGO, HYPE, ZEC, XLM, TRX).
@@ -67,6 +69,8 @@ Top 3 coins logged each tick with `mom`, `r1`, `r4`, `volSurge`, `breakout`.
 
 Flat, not locked, `attempts < 5`, not in cooldown, ≥75 min left in split:
 
+**Entry selection**: The bot iterates the ranked signals (by momentum) and picks the **first coin that passes all entry bars and is not blocked**, instead of only checking the top coin. When the top coin is skipped due to being blocked, it is logged.
+
 | Condition | Normal | Below-par (splitProfit < 0 & <240 min left) |
 |-----------|--------|---------------------------------------------|
 | `mom` | ≥ 2.8 | ≥ 2.2 |
@@ -85,14 +89,16 @@ Build to **98% of equity notional** in the single best coin (max leverage the ve
 
 **Adaptive tranche sizing**: Each coin has a learned cap starting at its universe cap. When a buy is refused with `volume_cap` and `details.max_qty`, the bot computes `allowed notional = max_qty * lastPrice * 0.95` (using the signal's `lastClose`), sets that as the new learned cap, and **immediately continues building with the smaller tranche** instead of giving up. On other rejections, halve once as before.
 
+**Learned cap floor & blocked coins**: If a coin's learned cap falls below $600 (venue caps for small coins can collapse to tens of dollars per order, making a $98k build impossible), the coin is **blocked for 45 minutes** and no entry attempt is made. The bot records `state.blockedCoins[symbol] = now + 45min` and does **not** count an attempt.
+
 Parameters:
-- Max 120 tranches per build
+- Max 200 tranches per build
 - Sleep 350 ms between orders
 - Stop when remaining < $150 or cash/equity target reached (98% of equity)
 
 For small coins (e.g., ALGO at ~$1,300 learned cap), building $98k takes ~75 tranches.
 
-**Flatten sells** use the same adaptive cap logic: parse `max_qty` on `volume_cap`, shrink chunk, continue until flat, up to 120 chunks.
+**Flatten sells** use the same adaptive cap logic: parse `max_qty` on `volume_cap`, shrink chunk, continue until flat, up to 200 chunks.
 
 ## Exit / Lock / Stop Rules
 

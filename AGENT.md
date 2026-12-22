@@ -24,11 +24,13 @@
 - **Signal**: Kraken public OHLC 5m for 15 coins; sleep 350ms between calls; need ≥160 candles; signal includes `lastClose` for adaptive sizing
 - **Target**: fetch leaderboard ≤10 min; target = clamp(topProfit/2 + 160, 460, 1200)
 - **Splits**: ends [2026-12-23T00:00Z, 2026-12-23T12:00Z]; flatten 25 min before end; after split 2 end flatten/log DONE/exit
-- **Entry**: flat, not locked, attempts<5, not cooldown, ≥75 min left; best coin must pass mom/r1/r4/trend/volSurge thresholds (lowered if below par & <240 min); volSurge≥0.55 gate bypassed when mom≥4.2 (normal) or mom≥3.6 (below-par)
-- **Sizing**: 98% equity notional in single coin. **Adaptive tranche sizing**: per-coin learned cap starting at universe cap; on `volume_cap` rejection parse `details.max_qty`, set learned cap = max_qty * lastClose * 0.95, continue building with smaller tranche (max 120 tranches, 350ms sleep, stop when remaining < $150). On other rejections halve once.
+- **Entry**: flat, not locked, attempts<5, not cooldown, ≥75 min left; **iterates ranked signals and picks first coin that passes all entry bars and is not blocked** (logs why top coin was skipped when blocked); thresholds: mom/r1/r4/trend/volSurge (lowered if below par & <240 min); volSurge≥0.55 gate bypassed when mom≥4.2 (normal) or mom≥3.6 (below-par)
+- **Sizing**: 98% equity notional in single coin. **Adaptive tranche sizing**: per-coin learned cap starting at universe cap; on `volume_cap` rejection parse `details.max_qty`, set learned cap = max_qty * lastClose * 0.95, continue building with smaller tranche (max 200 tranches, 350ms sleep, stop when remaining < $150). On other rejections halve once.
+
+- **Learned cap floor & blocked coins**: If learned cap falls below $600, abort build immediately, return distinct 'blocked' result, record `state.blockedCoins[symbol]=now+45min`, and do not count an attempt.
 - **Exits**: target→lock; attempt ≤–attemptStop→cooldown; peak≥260 & giveback≥max(150,0.38×peak)→flatten then lock if banked≥0.82×target else cooldown; split≤–700→lock; attemptStop=clamp(0.98*equity*atr*1.15,320,560) at entry (default 320 for legacy state)
 - **Locked**: no new entries, flatten residual
-- **Flatten**: sell in qty chunks by learned cap/mark; on `volume_cap` parse max_qty, update learned cap, continue with smaller chunk; on other rejections retry zero-fill once at half size, 350ms between, up to 120 chunks
+- **Flatten**: sell in qty chunks by learned cap/mark; on `volume_cap` parse max_qty, update learned cap, continue with smaller chunk; on other rejections retry zero-fill once at half size, 350ms between, up to 200 chunks
 - **Ensure fills**: before lock & at end, if fills<12 do $250 BTC round trips; while tagged<85% place far-below-market limit buys (BTC 0.0001 @ $1), log every 25
 - **DRY_RUN=1**: rank coins, log top 5 + bottom 3, exit 0 (no orders, no real API key needed)
 

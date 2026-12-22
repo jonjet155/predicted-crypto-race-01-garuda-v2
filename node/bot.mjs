@@ -48,7 +48,7 @@ const KRAKEN_SLEEP_MS = 350;
 const MIN_CANDLES = 160;
 const MIN_FILLS = 12;
 const FILL_ROUNDTRIP_NOTIONAL = 250;
-const MAX_TRANCHES = 120;
+const MAX_TRANCHES = 200;
 const MIN_REMAINDER_NOTIONAL = 150;
 const TARGET_EQUIPMENT = 0.98; // 98% of equity
 
@@ -79,6 +79,11 @@ const MIN_SPLIT_MINUTES_FOR_ENTRY = 75;
 
 // Per-coin learned cap storage (starts at universe cap, adapts down on volume_cap refusals)
 const learnedCaps = new Map();
+
+// Per-coin blocked tracking (when learned cap falls below $600)
+const blockedCoins = new Map();
+const BLOCKED_CAP_FLOOR = 600;
+const BLOCKED_DURATION_MS = 45 * 60 * 1000;
 
 // ============================================================
 // UTILITIES
@@ -452,6 +457,23 @@ function getLearnedCap(symbol) {
 // Set the learned cap for a symbol
 function setLearnedCap(symbol, cap) {
   learnedCaps.set(symbol, cap);
+  // If learned cap falls below floor, block the coin for 45 minutes
+  if (cap < BLOCKED_CAP_FLOOR) {
+    const unblockTime = Date.now() + BLOCKED_DURATION_MS;
+    blockedCoins.set(symbol, unblockTime);
+    log("BLOCKED: " + symbol + " learned cap $" + cap.toFixed(2) + " < $" + BLOCKED_CAP_FLOOR + ", blocked until " + new Date(unblockTime).toISOString());
+  }
+}
+
+// Check if a coin is currently blocked
+function isBlocked(symbol) {
+  const unblockTime = blockedCoins.get(symbol);
+  if (!unblockTime) return false;
+  if (Date.now() >= unblockTime) {
+    blockedCoins.delete(symbol);
+    return false;
+  }
+  return true;
 }
 
 // ============================================================
@@ -460,7 +482,7 @@ function setLearnedCap(symbol, cap) {
 
 async function flattenPositions(state, reason) {
   log(`Flattening: ${reason}`);
-  const positions = await getPositions();
+  const posAfterBuild = await getPositions();
   const nonDust = getNonDustPositions(positions);
   
   for (const pos of nonDust) {
@@ -485,19 +507,22 @@ async function flattenPositions(state, reason) {
         const status = order?.status;
         const filledQty = order?.filled_qty ?? 0;
         
-        if (status === 'rejected' && order?.reason === 'volume_cap') {
-          // Parse max_qty from response body
+        if (status === 'rejected') {
+          // Parse refusal reason and max_qty from response body
+          // Error body: {code:'order_refused', details:{max_qty:'500', reason:'volume_cap'}, message:'...'}
           let maxQty = null;
+          let refusalReason = null;
           try {
             const details = JSON.parse(res.receipt?.details || '{}');
             maxQty = details.max_qty;
+            refusalReason = details.reason || order?.reason;
           } catch {}
           
-          if (maxQty !== null) {
+          if (refusalReason === 'volume_cap' && maxQty !== null) {
             // Update learned cap: allowed notional = max_qty * markPrice * 0.95
             const newCap = maxQty * markPrice * 0.95;
             setLearnedCap(symbol, newCap);
-            log(`Sell volume_cap: updated learned cap for ${symbol} to $${newCap.toFixed(2)}, retrying with smaller chunk`);
+            log(`Sell volume_cap: updated learned cap for ${symbol} to ${newCap.toFixed(2)}, retrying with smaller chunk`);
             // Continue the loop with updated learned cap
             continue;
           }
@@ -535,14 +560,16 @@ async function flattenPositions(state, reason) {
       } catch (e) {
         log(`Sell order error: ${e.message}`);
         // Check if it's a volume_cap error with response body
+        // Error body: {code:'order_refused', details:{max_qty:'500', reason:'volume_cap'}, message:'...'}
         if (e.statusCode === 422 && e.responseBody) {
           try {
             const errData = JSON.parse(e.responseBody);
-            if (errData.reason === 'volume_cap' && errData.details?.max_qty !== undefined) {
+            const refusalReason = errData.details?.reason || errData.reason;
+            if (refusalReason === 'volume_cap' && errData.details?.max_qty !== undefined) {
               const maxQty = errData.details.max_qty;
               const newCap = maxQty * markPrice * 0.95;
               setLearnedCap(symbol, newCap);
-              log(`Sell volume_cap (exception): updated learned cap for ${symbol} to $${newCap.toFixed(2)}, retrying with smaller chunk`);
+              log(`Sell volume_cap (exception): updated learned cap for ${symbol} to ${newCap.toFixed(2)}, retrying with smaller chunk`);
               continue;
             }
           } catch {}
@@ -587,8 +614,17 @@ async function flattenPositions(state, reason) {
 // ============================================================
 
 async function buildPosition(state, symbol, equity) {
+  // Check if coin is blocked (learned cap below $600)
+  if (isBlocked(symbol)) {
+    const unblockTime = blockedCoins.get(symbol);
+    const err = new Error('blocked');
+    err.code = 'BLOCKED';
+    err.blockedUntil = unblockTime;
+    throw err;
+  }
+  
   const targetNotional = equity * TARGET_EQUIPMENT;
-  log(`Building position for ${symbol}: target notional $${targetNotional.toFixed(2)}`);
+  log(`Building position for ${symbol}: target notional ${targetNotional.toFixed(2)}`);
   
   // Find the signal to get lastClose
   const signals = await fetchAllSignals();
@@ -619,19 +655,22 @@ async function buildPosition(state, symbol, equity) {
       const status = order?.status;
       const filledQty = order?.filled_qty ?? 0;
       
-      if (status === 'rejected' && order?.reason === 'volume_cap') {
-        // Parse max_qty from response
+      if (status === 'rejected') {
+        // Parse refusal reason and max_qty from response body
+        // Error body: {code:'order_refused', details:{max_qty:'500', reason:'volume_cap'}, message:'...'}
         let maxQty = null;
+        let refusalReason = null;
         try {
           const details = JSON.parse(res.receipt?.details || '{}');
           maxQty = details.max_qty;
+          refusalReason = details.reason || order?.reason;
         } catch {}
         
-        if (maxQty !== null && lastClose) {
+        if (refusalReason === 'volume_cap' && maxQty !== null && lastClose) {
           // Update learned cap: allowed notional = max_qty * lastClose * 0.95
           const newCap = maxQty * lastClose * 0.95;
           setLearnedCap(symbol, newCap);
-          log(`Buy volume_cap: updated learned cap for ${symbol} to $${newCap.toFixed(2)}, continuing with smaller tranche`);
+          log(`Buy volume_cap: updated learned cap for ${symbol} to ${newCap.toFixed(2)}, continuing with smaller tranche`);
           // Continue the loop with updated learned cap
           continue;
         }
@@ -674,14 +713,16 @@ async function buildPosition(state, symbol, equity) {
     } catch (e) {
       log(`Buy order error: ${e.message}`);
       // Check if it's a volume_cap error with response body
+      // Error body: {code:'order_refused', details:{max_qty:'500', reason:'volume_cap'}, message:'...'}
       if (e.statusCode === 422 && e.responseBody) {
         try {
           const errData = JSON.parse(e.responseBody);
-          if (errData.reason === 'volume_cap' && errData.details?.max_qty !== undefined && lastClose) {
+          const refusalReason = errData.details?.reason || errData.reason;
+          if (refusalReason === 'volume_cap' && errData.details?.max_qty !== undefined && lastClose) {
             const maxQty = errData.details.max_qty;
             const newCap = maxQty * lastClose * 0.95;
             setLearnedCap(symbol, newCap);
-            log(`Buy volume_cap (exception): updated learned cap for ${symbol} to $${newCap.toFixed(2)}, continuing with smaller tranche`);
+            log(`Buy volume_cap (exception): updated learned cap for ${symbol} to ${newCap.toFixed(2)}, continuing with smaller tranche`);
             continue;
           }
         } catch {}
@@ -768,7 +809,7 @@ async function ensureFillsAndTagging(state) {
         log(`Fill round-trip buy: ${FILL_ROUNDTRIP_NOTIONAL} id=${clientOrderId}`);
         await sleep(2000);
         // Flatten
-        const positions = await getPositions();
+        const posAfterBuild = await getPositions();
         const btcPos = positions.find(p => p.symbol === 'BTC-USD' && p.market_value > DUST_THRESHOLD);
         if (btcPos) {
           const sellId = nextClientOrderId(state);
@@ -976,7 +1017,7 @@ async function main() {
     
     // In position: monitor exits
     if (state.coin) {
-      const positions = await getPositions();
+      const posAfterBuild = await getPositions();
       const currentPos = positions.find(p => p.symbol === state.coin && p.market_value > DUST_THRESHOLD);
       
       // Update peak profit
@@ -1091,60 +1132,88 @@ async function main() {
       log(`  ${i + 1}. ${s.symbol}: mom=${s.mom.toFixed(3)} r1=${(s.r1*100).toFixed(3)}% r4=${(s.r4*100).toFixed(3)}% volSurge=${s.volSurge.toFixed(2)} breakout=${s.breakout} trend=${(s.trend*100).toFixed(3)}%`);
     });
     
-    const best = signals[0];
-    if (!best) {
-      log('No valid signals');
-      await sleep(POLL_SEC * 1000);
-      continue;
-    }
-    
     // Determine thresholds
     const isBelowPar = splitProfit < 0 && minsLeft < 240;
     const momThresh = isBelowPar ? MOM_THRESHOLD_LOW : MOM_THRESHOLD;
     const r1Thresh = isBelowPar ? R1_THRESHOLD_LOW : R1_THRESHOLD;
     const momBypassVol = isBelowPar ? MOM_BYPASS_VOL_LOW : MOM_BYPASS_VOL;
     
-    // Check entry criteria
-    const passesMom = best.mom >= momThresh;
-    const passesR1 = best.r1 >= r1Thresh;
-    const passesR4 = best.r4 > 0;
-    const passesTrendOrBreakout = best.breakout || best.trend > 0;
-    const bypassesVolSurge = best.mom >= momBypassVol;
-    const passesVolSurge = bypassesVolSurge || best.volSurge >= VOL_SURGE_THRESHOLD;
-    
-    log(`Entry check ${best.symbol}: mom=${best.mom.toFixed(3)}>=${momThresh}(${passesMom}) r1=${(best.r1*100).toFixed(3)}%>=${(r1Thresh*100).toFixed(3)}%(${passesR1}) r4>0(${passesR4}) breakout/trend(${passesTrendOrBreakout}) volSurge=${best.volSurge.toFixed(2)}>=${VOL_SURGE_THRESHOLD}(${passesVolSurge}) bypassVol=${bypassesVolSurge} (mom>=${momBypassVol}) belowPar=${isBelowPar}`);
-    
-    if (passesMom && passesR1 && passesR4 && passesTrendOrBreakout && passesVolSurge) {
-      log(`ENTRY SIGNAL: ${best.symbol} selected`);
-      // Compute ATR-scaled attempt stop: clamp(0.98 * equity * atr * 1.15, 320, 560)
-      const attemptStop = Math.min(ATTEMPT_STOP_MAX, Math.max(ATTEMPT_STOP_MIN, equity * ATTEMPT_STOP_EQUITY_MULT * best.atr));
-      state.coin = best.symbol;
-      state.entryEquity = equity;
-      state.peakProfit = 0;
-      state.attemptStop = attemptStop;
-      saveState(state);
+    // Iterate ranked signals to find first coin that passes all bars and is not blocked
+    let selectedSignal = null;
+    for (const s of signals) {
+      // Skip blocked coins
+      if (isBlocked(s.symbol)) {
+        const unblockTime = blockedCoins.get(s.symbol);
+        log(`SKIP (blocked): ${s.symbol} blocked until ${new Date(unblockTime).toISOString()}`);
+        continue;
+      }
       
-      await buildPosition(state, best.symbol, equity);
-      // After buildPosition, check if we have any exposure; if not, don't count attempt
-      const positions = await getPositions();
-      const currentPos = positions.find(p => p.symbol === best.symbol && p.market_value > DUST_THRESHOLD);
-      if (!currentPos) {
-        // No position built - all orders errored/rejected
-        log(`No position built for ${best.symbol}, clearing state, short cooldown`);
+      const passesMom = s.mom >= momThresh;
+      const passesR1 = s.r1 >= r1Thresh;
+      const passesR4 = s.r4 > 0;
+      const passesTrendOrBreakout = s.breakout || s.trend > 0;
+      const bypassesVolSurge = s.mom >= momBypassVol;
+      const passesVolSurge = bypassesVolSurge || s.volSurge >= VOL_SURGE_THRESHOLD;
+      
+      log(`Entry check ${s.symbol}: mom=${s.mom.toFixed(3)}>=${momThresh}(${passesMom}) r1=${(s.r1*100).toFixed(3)}%>=${(r1Thresh*100).toFixed(3)}%(${passesR1}) r4>0(${passesR4}) breakout/trend(${passesTrendOrBreakout}) volSurge=${s.volSurge.toFixed(2)}>=${VOL_SURGE_THRESHOLD}(${passesVolSurge}) bypassVol=${bypassesVolSurge} (mom>=${momBypassVol}) belowPar=${isBelowPar}`);
+      
+      if (passesMom && passesR1 && passesR4 && passesTrendOrBreakout && passesVolSurge) {
+        selectedSignal = s;
+        break;
+      }
+    }
+    
+    if (!selectedSignal) {
+      log('No coin passes entry criteria');
+      await sleep(POLL_SEC * 1000);
+      continue;
+    }
+    
+    log(`ENTRY SIGNAL: ${selectedSignal.symbol} selected`);
+    // Compute ATR-scaled attempt stop: clamp(0.98 * equity * atr * 1.15, 320, 560)
+    const attemptStop = Math.min(ATTEMPT_STOP_MAX, Math.max(ATTEMPT_STOP_MIN, equity * ATTEMPT_STOP_EQUITY_MULT * selectedSignal.atr));
+    state.coin = selectedSignal.symbol;
+    state.entryEquity = equity;
+    state.peakProfit = 0;
+    state.attemptStop = attemptStop;
+    saveState(state);
+    
+    try {
+      await buildPosition(state, selectedSignal.symbol, equity);
+    } catch (e) {
+      if (e.code === 'BLOCKED') {
+        // Coin became blocked during build (learned cap dropped below $600)
+        log(`BUILD BLOCKED: ${selectedSignal.symbol} learned cap fell below $600, aborting build`);
         state.coin = null;
         state.entryEquity = 0;
         state.peakProfit = 0;
         state.attemptStop = 320;
-        // Short 3-minute cooldown instead of burning attempt
+        // Do NOT count an attempt, short cooldown
         state.cooldownUntil = Date.now() + 3 * 60 * 1000;
         saveState(state);
-      } else {
-        // Position successfully built - count the attempt
-        state.attempts += 1;
-        saveState(state);
+        await sleep(POLL_SEC * 1000);
+        continue;
       }
+      throw e;
+    }
+    
+    // After buildPosition, check if we have any exposure; if not, don't count attempt
+    const posAfterBuild = await getPositions();
+    const currentPos = posAfterBuild.find(p => p.symbol === selectedSignal.symbol && p.market_value > DUST_THRESHOLD);
+    if (!currentPos) {
+      // No position built - all orders errored/rejected
+      log(`No position built for ${selectedSignal.symbol}, clearing state, short cooldown`);
+      state.coin = null;
+      state.entryEquity = 0;
+      state.peakProfit = 0;
+      state.attemptStop = 320;
+      // Short 3-minute cooldown instead of burning attempt
+      state.cooldownUntil = Date.now() + 3 * 60 * 1000;
+      saveState(state);
     } else {
-      log('No coin passes entry criteria');
+      // Position successfully built - count the attempt
+      state.attempts += 1;
+      saveState(state);
     }
     
     await sleep(POLL_SEC * 1000);
