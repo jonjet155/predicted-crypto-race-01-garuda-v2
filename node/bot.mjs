@@ -895,9 +895,10 @@ async function fetchTarget(state) {
     const res = await httpsGet(LEADERBOARD_URL);
     const data = JSON.parse(res);
     if (data.entries && data.entries.length > 0) {
-      const top = data.entries[0];
+      const top = data.entries.find(e => !String(e.title || '').includes('Garuda')) || data.entries[0];
       const topProfit = top.values?.raw_profit_usd ?? 0;
-      const target = Math.min(1200, Math.max(460, topProfit / 2 + 160));
+      // John rule: lock the split once profit reaches 2x the #1 rival
+      const target = Math.min(600, Math.max(170, 2 * topProfit));
       if (target !== state.target) {
         state.target = target;
         state.lastLbFetch = now;
