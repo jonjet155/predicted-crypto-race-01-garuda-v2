@@ -799,9 +799,12 @@ async function ensureFillsAndTagging(state) {
   const acceptedOrders = orders.filter(o => 
     ['accepted', 'filled', 'cancelled'].includes(o.status)
   );
-  const taggedOrders = acceptedOrders.filter(o => 
-    o.client_order_id?.startsWith(`mf1.${RACE_COMMIT8}.`)
-  );
+  // A valid tag is mf1.<commit8>.<n> for any submitted commit: split 1
+  // orders carry the previous commit's tag after a resubmit, and they
+  // still count toward the gate. Counting only the current commit here
+  // would make this loop spam thousands of resting orders at race end.
+  const isTagged = o => /^mf1\.[0-9a-f]{8}\./.test(o.client_order_id || '');
+  const taggedOrders = acceptedOrders.filter(isTagged);
   const taggedShare = acceptedOrders.length > 0 ? taggedOrders.length / acceptedOrders.length : 1;
   log(`Tagged share: ${taggedOrders.length}/${acceptedOrders.length} = ${(taggedShare * 100).toFixed(1)}%`);
   
@@ -845,10 +848,10 @@ async function ensureFillsAndTagging(state) {
   
   // Ensure tagging dominance
   let attempt = 0;
-  while (taggedShare < 0.85) {
+  while (taggedShare < 0.85 && attempt < 300) {
     const freshOrders = await getOrders();
     const freshAccepted = freshOrders.filter(o => ['accepted', 'filled', 'cancelled'].includes(o.status));
-    const freshTagged = freshAccepted.filter(o => o.client_order_id?.startsWith(`mf1.${RACE_COMMIT8}.`));
+    const freshTagged = freshAccepted.filter(isTagged);
     const freshShare = freshAccepted.length > 0 ? freshTagged.length / freshAccepted.length : 1;
     
     if (freshShare >= 0.85) break;
