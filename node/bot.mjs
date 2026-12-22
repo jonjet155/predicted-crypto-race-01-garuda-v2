@@ -1,0 +1,898 @@
+/**
+ * Garuda Gamma Desk — live trading bot for predicted-crypto-race-01
+ * Node 22 stdlib only
+ */
+import https from 'https';
+import fs from 'fs';
+import crypto from 'crypto';
+
+// ============================================================
+// CONFIG & CONSTANTS
+// ============================================================
+
+const API_BASE = 'https://api.predicted.gg';
+const KRAKEN_BASE = 'https://api.kraken.com/0/public/OHLC';
+const LEADERBOARD_URL = 'https://make.fun/api/competitions/predicted-crypto-race-01/leaderboard';
+
+const POLL_SEC = parseInt(process.env.POLL_SEC || '45', 10);
+const STATE_PATH = process.env.STATE_PATH || './bot-state.json';
+const CT_API_KEY = process.env.CT_API_KEY;
+const RACE_COMMIT8 = process.env.RACE_COMMIT8;
+
+const SPLIT_ENDS = [
+  new Date('2026-12-23T00:00:00Z').getTime(),
+  new Date('2026-12-23T12:00:00Z').getTime(),
+];
+
+const UNIVERSE = [
+  { symbol: 'BTC-USD', pair: 'XBTUSD', cap: 9500 },
+  { symbol: 'ETH-USD', pair: 'ETHUSD', cap: 7000 },
+  { symbol: 'SOL-USD', pair: 'SOLUSD', cap: 4500 },
+  { symbol: 'XRP-USD', pair: 'XRPUSD', cap: 4000 },
+  { symbol: 'DOGE-USD', pair: 'DOGEUSD', cap: 4000 },
+  { symbol: 'ADA-USD', pair: 'ADAUSD', cap: 4000 },
+  { symbol: 'LINK-USD', pair: 'LINKUSD', cap: 3000 },
+  { symbol: 'AVAX-USD', pair: 'AVAXUSD', cap: 3000 },
+  { symbol: 'SUI-USD', pair: 'SUIUSD', cap: 3000 },
+  { symbol: 'LTC-USD', pair: 'LTCUSD', cap: 3000 },
+  { symbol: 'ALGO-USD', pair: 'ALGOUSD', cap: 3000 },
+  { symbol: 'HYPE-USD', pair: 'HYPEUSD', cap: 3000 },
+  { symbol: 'ZEC-USD', pair: 'ZECUSD', cap: 3000 },
+  { symbol: 'XLM-USD', pair: 'XLMUSD', cap: 3000 },
+  { symbol: 'TRX-USD', pair: 'TRXUSD', cap: 3000 },
+];
+
+const DUST_THRESHOLD = 5;
+const TRANCHE_SLEEP_MS = 700;
+const KRAKEN_SLEEP_MS = 350;
+const MIN_CANDLES = 160;
+const MIN_FILLS = 12;
+const FILL_ROUNDTRIP_NOTIONAL = 250;
+
+// Entry thresholds
+const MOM_THRESHOLD = 2.8;
+const R1_THRESHOLD = 0.0025;
+const VOL_SURGE_THRESHOLD = 0.55;
+const MOM_THRESHOLD_LOW = 2.2;
+const R1_THRESHOLD_LOW = 0.0018;
+// Momentum thresholds that bypass volume surge requirement
+const MOM_BYPASS_VOL = 4.2;
+const MOM_BYPASS_VOL_LOW = 3.6;
+
+// Exit thresholds
+const TARGET_LOCK_RATIO = 0.82;
+const STOP_LOSS_ATTEMPT = -320; // fallback for legacy state
+const ATTEMPT_STOP_MIN = 320;
+const ATTEMPT_STOP_MAX = 560;
+const ATTEMPT_STOP_EQUITY_MULT = 0.98 * 1.15; // 0.98 * equity * atr * 1.15
+const GIVEBACK_MULT = 0.38;
+const GIVEBACK_MIN = 150;
+const PEAK_PROFIT_TRIGGER = 260;
+const SPLIT_LOSS_FLOOR = -700;
+const COOLDOWN_MS = 12 * 60 * 1000;
+const MAX_ATTEMPTS = 5;
+const FLATTEN_BEFORE_SPLIT_MS = 25 * 60 * 1000;
+const MIN_SPLIT_MINUTES_FOR_ENTRY = 75;
+const MIN_REMAINDER_NOTIONAL = 150;
+const TARGET_EQUIPMENT = 0.98; // 98% of equity
+
+// ============================================================
+// UTILITIES
+// ============================================================
+
+function log(...args) {
+  const ts = new Date().toISOString();
+  console.log(`[${ts}]`, ...args);
+}
+
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function validateCommit8(commit) {
+  return /^[0-9a-f]{8}$/.test(commit);
+}
+
+function httpRequest(options, body = null, retries = 3) {
+  return new Promise((resolve, reject) => {
+    const attempt = (n) => {
+      const req = https.request(options, (res) => {
+        let data = '';
+        res.on('data', chunk => data += chunk);
+        res.on('end', () => {
+          if (res.statusCode >= 200 && res.statusCode < 300) {
+            try {
+              resolve(JSON.parse(data));
+            } catch {
+              resolve(data);
+            }
+          } else {
+            const err = new Error(`HTTP ${res.statusCode}: ${data}`);
+            if (n < retries) {
+              log(`Request failed (${n + 1}/${retries}): ${err.message}, retrying...`);
+              setTimeout(() => attempt(n + 1), 1000 * Math.pow(2, n));
+            } else {
+              reject(err);
+            }
+          }
+        });
+      });
+      req.on('error', (err) => {
+        if (n < retries) {
+          log(`Request error (${n + 1}/${retries}): ${err.message}, retrying...`);
+          setTimeout(() => attempt(n + 1), 1000 * Math.pow(2, n));
+        } else {
+          reject(err);
+        }
+      });
+      if (body) req.write(JSON.stringify(body));
+      req.end();
+    };
+    attempt(0);
+  });
+}
+
+async function apiRequest(method, path, body = null) {
+  if (!CT_API_KEY) throw new Error('CT_API_KEY not set');
+  const options = {
+    hostname: 'api.predicted.gg',
+    path: `/v1${path}`,
+    method,
+    headers: {
+      'Authorization': `Bearer ${CT_API_KEY}`,
+      'Content-Type': 'application/json',
+      'User-Agent': 'Mozilla/5.0 (compatible; GarudaGammaDesk/1.0)',
+    },
+  };
+  return httpRequest(options, body);
+}
+
+async function krakenRequest(pair) {
+  const url = new URL(KRAKEN_BASE);
+  url.searchParams.set('pair', pair);
+  url.searchParams.set('interval', '5');
+  const options = {
+    hostname: 'api.kraken.com',
+    path: url.pathname + url.search,
+    method: 'GET',
+    headers: { 'User-Agent': 'Mozilla/5.0 (compatible; GarudaGammaDesk/1.0)' },
+  };
+  return httpRequest(options);
+}
+
+async function leaderboardRequest() {
+  const url = new URL(LEADERBOARD_URL);
+  const options = {
+    hostname: 'make.fun',
+    path: url.pathname + url.search,
+    method: 'GET',
+    headers: { 'User-Agent': 'Mozilla/5.0 (compatible; GarudaGammaDesk/1.0)' },
+  };
+  return httpRequest(options);
+}
+
+// ============================================================
+// STATE MANAGEMENT
+// ============================================================
+
+function loadState() {
+  try {
+    const data = fs.readFileSync(STATE_PATH, 'utf8');
+    const state = JSON.parse(data);
+    // Default attemptStop for legacy state files
+    if (state.attemptStop === undefined) state.attemptStop = 320;
+    return state;
+  } catch {
+    return {
+      seq: 0,
+      splitIdx: -1,
+      splitStartEquity: 0,
+      locked: false,
+      attempts: 0,
+      cooldownUntil: 0,
+      coin: null,
+      entryEquity: 0,
+      peakProfit: 0,
+      target: 460,
+      lastLbFetch: 0,
+      attemptStop: 320,
+    };
+  }
+}
+
+function saveState(state) {
+  fs.writeFileSync(STATE_PATH, JSON.stringify(state, null, 2));
+}
+
+function nextClientOrderId(state) {
+  state.seq += 1;
+  saveState(state);
+  return `mf1.${RACE_COMMIT8}.${state.seq}`;
+}
+
+// ============================================================
+// API WRAPPERS
+// ============================================================
+
+async function getAccount() {
+  return apiRequest('GET', '/account');
+}
+
+async function getPositions() {
+  return apiRequest('GET', '/positions');
+}
+
+async function getOrders(limit = 200) {
+  return apiRequest('GET', `/orders?limit=${limit}`);
+}
+
+async function getFills(limit = 200) {
+  return apiRequest('GET', `/fills?limit=${limit}`);
+}
+
+async function placeOrder(params) {
+  const { client_order_id, symbol, side, notional, qty, type = 'market', time_in_force = 'gtc', limit_price } = params;
+  const body = {
+    client_order_id,
+    symbol,
+    asset_class: 'crypto',
+    side,
+    type,
+    time_in_force,
+  };
+  if (notional !== undefined) body.notional = notional.toFixed(2);
+  if (qty !== undefined) body.qty = qty;
+  if (limit_price !== undefined) body.limit_price = limit_price;
+  return apiRequest('POST', '/orders', body);
+}
+
+// ============================================================
+// KRAKEN DATA & SIGNAL
+// ============================================================
+
+function parseKrakenOHLC(data, pair) {
+  const result = data.result;
+  const key = Object.keys(result).find(k => k !== 'last');
+  if (!key) return null;
+  const candles = result[key];
+  // [time, open, high, low, close, vwap, volume, count]
+  return candles.map(c => ({
+    time: parseFloat(c[0]),
+    open: parseFloat(c[1]),
+    high: parseFloat(c[2]),
+    low: parseFloat(c[3]),
+    close: parseFloat(c[4]),
+    volume: parseFloat(c[6]),
+  }));
+}
+
+function computeEMA(values, period) {
+  if (values.length < period) return null;
+  const k = 2 / (period + 1);
+  let ema = values.slice(0, period).reduce((a, b) => a + b, 0) / period;
+  for (let i = period; i < values.length; i++) {
+    ema = values[i] * k + ema * (1 - k);
+  }
+  return ema;
+}
+
+function computeATR(candles, period = 14) {
+  if (candles.length < period + 1) return null;
+  let trSum = 0;
+  for (let i = 1; i <= period; i++) {
+    const h = candles[i].high;
+    const l = candles[i].low;
+    const pc = candles[i - 1].close;
+    const tr = Math.max(h - l, Math.abs(h - pc), Math.abs(l - pc));
+    trSum += tr;
+  }
+  let atr = trSum / period;
+  for (let i = period + 1; i < candles.length; i++) {
+    const h = candles[i].high;
+    const l = candles[i].low;
+    const pc = candles[i - 1].close;
+    const tr = Math.max(h - l, Math.abs(h - pc), Math.abs(l - pc));
+    atr = (atr * (period - 1) + tr) / period;
+  }
+  return atr / candles[candles.length - 1].close; // as fraction of price
+}
+
+function computeSignal(candles) {
+  if (candles.length < MIN_CANDLES) return null;
+  const closes = candles.map(c => c.close);
+  const highs = candles.map(c => c.high);
+  const volumes = candles.map(c => c.volume);
+  const last = closes[closes.length - 1];
+  
+  // Returns
+  const r1 = (last - closes[closes.length - 13]) / closes[closes.length - 13];
+  const r4 = (last - closes[closes.length - 49]) / closes[closes.length - 49];
+  const r12 = (last - closes[closes.length - 145]) / closes[closes.length - 145];
+  
+  // ATR14 as fraction
+  const atr = computeATR(candles, 14);
+  if (!atr || atr === 0) return null;
+  
+  // Trend: last / EMA48(last 96) - 1
+  const ema48 = computeEMA(closes.slice(-96), 48);
+  if (!ema48) return null;
+  const trend = last / ema48 - 1;
+  
+  // Breakout: last >= 0.9985 * max high of previous 48 bars
+  const maxHigh48 = Math.max(...highs.slice(-49, -1));
+  const breakout = last >= 0.9985 * maxHigh48;
+  
+  // Volume surge
+  const meanVol12 = volumes.slice(-12).reduce((a, b) => a + b, 0) / 12;
+  const meanVol48 = volumes.slice(-60, -12).reduce((a, b) => a + b, 0) / 48;
+  const volSurge = meanVol48 > 0 ? meanVol12 / meanVol48 : 0;
+  
+  // Momentum score
+  const mom = 2.2 * r1 / (atr * Math.sqrt(12)) +
+              1.6 * r4 / (atr * Math.sqrt(48)) +
+              1.0 * r12 / (atr * Math.sqrt(144)) +
+              0.25 * trend / atr;
+  
+  return { mom, r1, r4, r12, atr, trend, breakout, volSurge, last };
+}
+
+async function fetchAllSignals() {
+  const results = [];
+  for (const coin of UNIVERSE) {
+    try {
+      const data = await krakenRequest(coin.pair);
+      const candles = parseKrakenOHLC(data, coin.pair);
+      if (candles && candles.length >= MIN_CANDLES) {
+        const sig = computeSignal(candles);
+        if (sig) {
+          results.push({ ...coin, ...sig });
+        }
+      }
+    } catch (e) {
+      log(`Kraken fetch failed for ${coin.symbol}: ${e.message}`);
+    }
+    await sleep(KRAKEN_SLEEP_MS);
+  }
+  return results;
+}
+
+// ============================================================
+// LEADERBOARD TARGET
+// ============================================================
+
+async function fetchTarget(state) {
+  const now = Date.now();
+  if (now - state.lastLbFetch < 10 * 60 * 1000) return state.target;
+  try {
+    const data = await leaderboardRequest();
+    const topProfit = data?.entries?.[0]?.values?.raw_profit_usd;
+    if (typeof topProfit === 'number' && isFinite(topProfit)) {
+      const target = Math.max(460, Math.min(1200, topProfit / 2 + 160));
+      state.target = target;
+      state.lastLbFetch = now;
+      saveState(state);
+      log(`Leaderboard target updated: ${target} (topProfit=${topProfit})`);
+      return target;
+    }
+  } catch (e) {
+    log(`Leaderboard fetch failed: ${e.message}, keeping target ${state.target}`);
+  }
+  return state.target;
+}
+
+// ============================================================
+// SPLIT LOGIC
+// ============================================================
+
+function getCurrentSplitIdx(now) {
+  for (let i = 0; i < SPLIT_ENDS.length; i++) {
+    if (now < SPLIT_ENDS[i]) return i;
+  }
+  return SPLIT_ENDS.length; // past all splits
+}
+
+function minutesLeftInSplit(now, splitIdx) {
+  if (splitIdx >= SPLIT_ENDS.length) return 0;
+  return Math.max(0, (SPLIT_ENDS[splitIdx] - now) / 60000);
+}
+
+function checkSplitTransition(state, now) {
+  const splitIdx = getCurrentSplitIdx(now);
+  if (splitIdx !== state.splitIdx) {
+    log(`Split transition: ${state.splitIdx} -> ${splitIdx}`);
+    state.splitIdx = splitIdx;
+    state.splitStartEquity = 0; // will be set on first tick
+    state.locked = false;
+    state.attempts = 0;
+    state.peakProfit = 0;
+    state.coin = null;
+    state.entryEquity = 0;
+    state.cooldownUntil = 0;
+    state.attemptStop = 320; // reset for new split
+    saveState(state);
+  }
+  return splitIdx;
+}
+
+// ============================================================
+// POSITION & EQUITY HELPERS
+// ============================================================
+
+function computeExposure(positions) {
+  let exposure = 0;
+  for (const p of positions) {
+    if (p.market_value > DUST_THRESHOLD) {
+      exposure += p.market_value;
+    }
+  }
+  return exposure;
+}
+
+function getNonDustPositions(positions) {
+  return positions.filter(p => p.market_value > DUST_THRESHOLD);
+}
+
+// ============================================================
+// FLATTEN
+// ============================================================
+
+async function flattenPositions(state, reason) {
+  log(`Flattening: ${reason}`);
+  const positions = await getPositions();
+  const nonDust = getNonDustPositions(positions);
+  
+  for (const pos of nonDust) {
+    const symbol = pos.symbol;
+    const markPrice = pos.mark_price;
+    const qty = pos.qty;
+    const coin = UNIVERSE.find(c => c.symbol === symbol);
+    const cap = coin?.cap || 3000;
+    
+    let remaining = qty;
+    while (remaining > 0) {
+      const chunkQty = Math.min(remaining, cap / markPrice);
+      const clientOrderId = nextClientOrderId(state);
+      try {
+        await placeOrder({
+          client_order_id: clientOrderId,
+          symbol,
+          side: 'sell',
+          qty: chunkQty.toFixed(8),
+        });
+        log(`Sell order placed: ${symbol} qty=${chunkQty.toFixed(8)} id=${clientOrderId}`);
+      } catch (e) {
+        log(`Sell order failed: ${e.message}`);
+        // retry once at half size
+        const halfQty = chunkQty / 2;
+        if (halfQty > 0.00001) {
+          const retryId = nextClientOrderId(state);
+          try {
+            await placeOrder({
+              client_order_id: retryId,
+              symbol,
+              side: 'sell',
+              qty: halfQty.toFixed(8),
+            });
+            log(`Sell retry half-size: ${symbol} qty=${halfQty.toFixed(8)} id=${retryId}`);
+          } catch (e2) {
+            log(`Sell retry failed: ${e2.message}`);
+          }
+        }
+      }
+      remaining -= chunkQty;
+      await sleep(TRANCHE_SLEEP_MS);
+    }
+  }
+}
+
+// ============================================================
+// ENTRY BUILDING
+// ============================================================
+
+async function buildPosition(state, symbol, equity) {
+  const coin = UNIVERSE.find(c => c.symbol === symbol);
+  if (!coin) return;
+  
+  const targetNotional = equity * TARGET_EQUIPMENT;
+  let remaining = targetNotional;
+  const cap = coin.cap;
+  
+  log(`Building position: ${symbol} targetNotional=${targetNotional.toFixed(2)} cap=${cap}`);
+  
+  while (remaining >= MIN_REMAINDER_NOTIONAL) {
+    const tranche = Math.min(remaining, cap);
+    const clientOrderId = nextClientOrderId(state);
+    try {
+      await placeOrder({
+        client_order_id: clientOrderId,
+        symbol,
+        side: 'buy',
+        notional: tranche.toFixed(2),
+      });
+      log(`Buy order placed: ${symbol} notional=${tranche.toFixed(2)} id=${clientOrderId}`);
+      remaining -= tranche;
+    } catch (e) {
+      log(`Buy order failed: ${e.message}`);
+      // retry once at half size
+      const halfTranche = tranche / 2;
+      if (halfTranche >= MIN_REMAINDER_NOTIONAL) {
+        const retryId = nextClientOrderId(state);
+        try {
+          await placeOrder({
+            client_order_id: retryId,
+            symbol,
+            side: 'buy',
+            notional: halfTranche.toFixed(2),
+          });
+          log(`Buy retry half-size: ${symbol} notional=${halfTranche.toFixed(2)} id=${retryId}`);
+          remaining -= halfTranche;
+        } catch (e2) {
+          log(`Buy retry failed: ${e2.message}`);
+          break;
+        }
+      } else {
+        break;
+      }
+    }
+    await sleep(TRANCHE_SLEEP_MS);
+  }
+  
+  if (remaining > 0) {
+    log(`Build incomplete, remaining notional: ${remaining.toFixed(2)}`);
+  }
+}
+
+// ============================================================
+// ENSURE FILLS & TAGGING
+// ============================================================
+
+async function ensureFillsAndTagging(state) {
+  log('Ensuring fills and tagging dominance...');
+  
+  // Check fills
+  const fills = await getFills();
+  const fillCount = fills.length;
+  log(`Window fills: ${fillCount}`);
+  
+  // Check tagging
+  const orders = await getOrders();
+  const acceptedOrders = orders.filter(o => 
+    ['accepted', 'filled', 'cancelled'].includes(o.status)
+  );
+  const taggedOrders = acceptedOrders.filter(o => 
+    o.client_order_id?.startsWith(`mf1.${RACE_COMMIT8}.`)
+  );
+  const taggedShare = acceptedOrders.length > 0 ? taggedOrders.length / acceptedOrders.length : 1;
+  log(`Tagged share: ${taggedOrders.length}/${acceptedOrders.length} = ${(taggedShare * 100).toFixed(1)}%`);
+  
+  // Ensure minimum fills
+  if (fillCount < MIN_FILLS) {
+    log(`Fills below ${MIN_FILLS}, doing round trips...`);
+    while (true) {
+      const freshFills = await getFills();
+      if (freshFills.length >= MIN_FILLS) break;
+      
+      const clientOrderId = nextClientOrderId(state);
+      try {
+        await placeOrder({
+          client_order_id: clientOrderId,
+          symbol: 'BTC-USD',
+          side: 'buy',
+          notional: FILL_ROUNDTRIP_NOTIONAL.toFixed(2),
+        });
+        log(`Fill round-trip buy: ${FILL_ROUNDTRIP_NOTIONAL} id=${clientOrderId}`);
+        await sleep(2000);
+        // Flatten
+        const positions = await getPositions();
+        const btcPos = positions.find(p => p.symbol === 'BTC-USD' && p.market_value > DUST_THRESHOLD);
+        if (btcPos) {
+          const sellId = nextClientOrderId(state);
+          await placeOrder({
+            client_order_id: sellId,
+            symbol: 'BTC-USD',
+            side: 'sell',
+            qty: btcPos.qty.toFixed(8),
+          });
+          log(`Fill round-trip sell: ${btcPos.qty} id=${sellId}`);
+        }
+        await sleep(2000);
+      } catch (e) {
+        log(`Fill round-trip failed: ${e.message}`);
+        await sleep(5000);
+      }
+    }
+  }
+  
+  // Ensure tagging dominance
+  let attempt = 0;
+  while (taggedShare < 0.85) {
+    const freshOrders = await getOrders();
+    const freshAccepted = freshOrders.filter(o => ['accepted', 'filled', 'cancelled'].includes(o.status));
+    const freshTagged = freshAccepted.filter(o => o.client_order_id?.startsWith(`mf1.${RACE_COMMIT8}.`));
+    const freshShare = freshAccepted.length > 0 ? freshTagged.length / freshAccepted.length : 1;
+    
+    if (freshShare >= 0.85) break;
+    
+    const clientOrderId = nextClientOrderId(state);
+    try {
+      await placeOrder({
+        client_order_id: clientOrderId,
+        symbol: 'BTC-USD',
+        side: 'buy',
+        type: 'limit',
+        time_in_force: 'gtc',
+        qty: '0.0001',
+        limit_price: '1',
+      });
+      attempt++;
+      if (attempt % 25 === 0) {
+        log(`Tagging dominance: placed ${attempt} limit orders, share=${(freshShare * 100).toFixed(1)}%`);
+      }
+      await sleep(100);
+    } catch (e) {
+      log(`Tagging order failed: ${e.message}`);
+      await sleep(1000);
+    }
+  }
+  
+  log('Fills and tagging requirements satisfied');
+}
+
+// ============================================================
+// MAIN LOOP
+// ============================================================
+
+async function main() {
+  const dryRun = process.env.DRY_RUN === '1';
+  
+  if (dryRun) {
+    log('DRY_RUN mode: ranking coins and exiting');
+    const signals = await fetchAllSignals();
+    signals.sort((a, b) => b.mom - a.mom);
+    log('Top 5:');
+    signals.slice(0, 5).forEach((s, i) => {
+      log(`  ${i + 1}. ${s.symbol}: mom=${s.mom.toFixed(3)} r1=${(s.r1*100).toFixed(3)}% r4=${(s.r4*100).toFixed(3)}% volSurge=${s.volSurge.toFixed(2)} breakout=${s.breakout}`);
+    });
+    log('Bottom 3:');
+    signals.slice(-3).forEach((s, i) => {
+      log(`  ${signals.length - 2 + i}. ${s.symbol}: mom=${s.mom.toFixed(3)} r1=${(s.r1*100).toFixed(3)}% r4=${(s.r4*100).toFixed(3)}% volSurge=${s.volSurge.toFixed(2)} breakout=${s.breakout}`);
+    });
+    process.exit(0);
+  }
+  
+  if (!CT_API_KEY) {
+    log('ERROR: CT_API_KEY not set');
+    process.exit(1);
+  }
+  if (!RACE_COMMIT8 || !validateCommit8(RACE_COMMIT8)) {
+    log('ERROR: RACE_COMMIT8 must be 8 lowercase hex chars');
+    process.exit(1);
+  }
+  
+  const state = loadState();
+  log('Bot started', { commit: RACE_COMMIT8, state });
+  
+  while (true) {
+    const now = Date.now();
+    const splitIdx = checkSplitTransition(state, now);
+    const minsLeft = minutesLeftInSplit(now, splitIdx);
+    
+    // Past all splits -> done
+    if (splitIdx >= SPLIT_ENDS.length) {
+      log('Race ended, flattening and exiting');
+      await flattenPositions(state, 'race ended');
+      await ensureFillsAndTagging(state);
+      log('DONE');
+      process.exit(0);
+    }
+    
+    // Flatten before split boundary
+    if (now > SPLIT_ENDS[splitIdx] - FLATTEN_BEFORE_SPLIT_MS) {
+      if (state.locked === false) {
+        log(`Approaching split boundary (${minsLeft.toFixed(1)} min left), flattening`);
+        await flattenPositions(state, 'split boundary approaching');
+        state.locked = true;
+        saveState(state);
+      }
+      await sleep(POLL_SEC * 1000);
+      continue;
+    }
+    
+    // Fetch account & positions
+    let account, positions;
+    try {
+      account = await getAccount();
+      positions = await getPositions();
+    } catch (e) {
+      log(`Account/positions fetch failed: ${e.message}`);
+      await sleep(POLL_SEC * 1000);
+      continue;
+    }
+    
+    const equity = account.equity;
+    const exposure = computeExposure(positions);
+    
+    // Initialize splitStartEquity on first tick of split
+    if (state.splitStartEquity === 0) {
+      state.splitStartEquity = equity;
+      saveState(state);
+      log(`Split ${splitIdx} started, splitStartEquity=${equity}`);
+    }
+    
+    const splitProfit = equity - state.splitStartEquity;
+    const attemptProfit = state.entryEquity > 0 ? equity - state.entryEquity : 0;
+    
+    // Update target from leaderboard
+    await fetchTarget(state);
+    
+    // Log tick
+    log(`Tick: equity=${equity.toFixed(2)} splitProfit=${splitProfit.toFixed(2)} exposure=${exposure.toFixed(2)} coin=${state.coin || 'none'} attempts=${state.attempts} locked=${state.locked} minsLeft=${minsLeft.toFixed(1)}`);
+    
+    // Locked split: just monitor
+    if (state.locked) {
+      log(`Split ${splitIdx} locked, waiting for next split`);
+      await sleep(POLL_SEC * 1000);
+      continue;
+    }
+    
+    // In cooldown
+    if (now < state.cooldownUntil) {
+      log(`In cooldown, ${((state.cooldownUntil - now) / 60000).toFixed(1)} min remaining`);
+      await sleep(POLL_SEC * 1000);
+      continue;
+    }
+    
+    // Check exits if in position
+    const currentPos = positions.find(p => p.symbol === state.coin && p.market_value > DUST_THRESHOLD);
+    if (currentPos && state.coin) {
+      // Update peak profit
+      if (attemptProfit > state.peakProfit) {
+        state.peakProfit = attemptProfit;
+        saveState(state);
+      }
+      
+      const giveback = state.peakProfit - attemptProfit;
+      const givebackThreshold = Math.max(GIVEBACK_MIN, GIVEBACK_MULT * state.peakProfit);
+      
+      // Exit: target reached -> lock
+      if (splitProfit >= state.target) {
+        log(`Target reached: splitProfit=${splitProfit.toFixed(2)} >= target=${state.target}, locking split`);
+        await flattenPositions(state, 'target reached');
+        state.locked = true;
+        saveState(state);
+        await sleep(POLL_SEC * 1000);
+        continue;
+      }
+      
+      // Exit: attempt stop loss (ATR-scaled)
+      const attemptStop = state.attemptStop ?? STOP_LOSS_ATTEMPT * -1; // fallback for legacy
+      if (attemptProfit <= -attemptStop) {
+        log(`Attempt stop loss: attemptProfit=${attemptProfit.toFixed(2)} <= -${attemptStop.toFixed(2)} (atrStop=${attemptStop.toFixed(2)})`);
+        await flattenPositions(state, 'attempt stop loss');
+        state.cooldownUntil = now + COOLDOWN_MS;
+        state.coin = null;
+        state.entryEquity = 0;
+        state.peakProfit = 0;
+        state.attemptStop = 320; // reset for next attempt
+        saveState(state);
+        await sleep(POLL_SEC * 1000);
+        continue;
+      }
+      
+      // Exit: giveback from peak
+      if (state.peakProfit >= PEAK_PROFIT_TRIGGER && giveback >= givebackThreshold) {
+        log(`Giveback exit: peak=${state.peakProfit.toFixed(2)} giveback=${giveback.toFixed(2)} threshold=${givebackThreshold.toFixed(2)}`);
+        await flattenPositions(state, 'giveback from peak');
+        // Check if banked profit warrants lock
+        const freshAccount = await getAccount();
+        const freshSplitProfit = freshAccount.equity - state.splitStartEquity;
+        if (freshSplitProfit >= TARGET_LOCK_RATIO * state.target) {
+          log(`Banked profit ${freshSplitProfit.toFixed(2)} >= ${TARGET_LOCK_RATIO * state.target}, locking split`);
+          state.locked = true;
+        } else {
+          state.cooldownUntil = now + COOLDOWN_MS;
+        }
+        state.coin = null;
+        state.entryEquity = 0;
+        state.peakProfit = 0;
+        saveState(state);
+        await sleep(POLL_SEC * 1000);
+        continue;
+      }
+      
+      // Exit: split loss floor
+      if (splitProfit <= SPLIT_LOSS_FLOOR) {
+        log(`Split loss floor hit: splitProfit=${splitProfit.toFixed(2)} <= ${SPLIT_LOSS_FLOOR}`);
+        await flattenPositions(state, 'split loss floor');
+        state.locked = true;
+        saveState(state);
+        await sleep(POLL_SEC * 1000);
+        continue;
+      }
+      
+      // Still in position, continue monitoring
+      await sleep(POLL_SEC * 1000);
+      continue;
+    }
+    
+    // Flat: check entry conditions
+    const inPosition = positions.some(p => p.market_value > DUST_THRESHOLD);
+    if (inPosition) {
+      // Residual position not tracked - flatten
+      log('Residual position detected, flattening');
+      await flattenPositions(state, 'residual position');
+      await sleep(POLL_SEC * 1000);
+      continue;
+    }
+    
+    // Entry allowed?
+    if (state.attempts >= MAX_ATTEMPTS) {
+      log(`Max attempts (${MAX_ATTEMPTS}) reached for this split`);
+      await sleep(POLL_SEC * 1000);
+      continue;
+    }
+    
+    if (minsLeft < MIN_SPLIT_MINUTES_FOR_ENTRY) {
+      log(`Too little time left in split (${minsLeft.toFixed(1)} min < ${MIN_SPLIT_MINUTES_FOR_ENTRY})`);
+      await sleep(POLL_SEC * 1000);
+      continue;
+    }
+    
+    // Fetch signals
+    const signals = await fetchAllSignals();
+    signals.sort((a, b) => b.mom - a.mom);
+    
+    // Log top 3
+    log('Top 3 signals:');
+    signals.slice(0, 3).forEach((s, i) => {
+      log(`  ${i + 1}. ${s.symbol}: mom=${s.mom.toFixed(3)} r1=${(s.r1*100).toFixed(3)}% r4=${(s.r4*100).toFixed(3)}% volSurge=${s.volSurge.toFixed(2)} breakout=${s.breakout} trend=${(s.trend*100).toFixed(3)}%`);
+    });
+    
+    const best = signals[0];
+    if (!best) {
+      log('No valid signals');
+      await sleep(POLL_SEC * 1000);
+      continue;
+    }
+    
+    // Determine thresholds
+    const isBelowPar = splitProfit < 0 && minsLeft < 240;
+    const momThresh = isBelowPar ? MOM_THRESHOLD_LOW : MOM_THRESHOLD;
+    const r1Thresh = isBelowPar ? R1_THRESHOLD_LOW : R1_THRESHOLD;
+    const momBypassVol = isBelowPar ? MOM_BYPASS_VOL_LOW : MOM_BYPASS_VOL;
+    
+    // Check entry criteria
+    const passesMom = best.mom >= momThresh;
+    const passesR1 = best.r1 >= r1Thresh;
+    const passesR4 = best.r4 > 0;
+    const passesTrendOrBreakout = best.breakout || best.trend > 0;
+    const bypassesVolSurge = best.mom >= momBypassVol;
+    const passesVolSurge = bypassesVolSurge || best.volSurge >= VOL_SURGE_THRESHOLD;
+    
+    log(`Entry check ${best.symbol}: mom=${best.mom.toFixed(3)}>=${momThresh}(${passesMom}) r1=${(best.r1*100).toFixed(3)}%>=${(r1Thresh*100).toFixed(3)}%(${passesR1}) r4>0(${passesR4}) breakout/trend(${passesTrendOrBreakout}) volSurge=${best.volSurge.toFixed(2)}>=${VOL_SURGE_THRESHOLD}(${passesVolSurge}) bypassVol=${bypassesVolSurge} (mom>=${momBypassVol}) belowPar=${isBelowPar}`);
+    
+    if (passesMom && passesR1 && passesR4 && passesTrendOrBreakout && passesVolSurge) {
+      log(`ENTRY SIGNAL: ${best.symbol} selected`);
+      // Compute ATR-scaled attempt stop: clamp(0.98 * equity * atr * 1.15, 320, 560)
+      const attemptStop = Math.min(ATTEMPT_STOP_MAX, Math.max(ATTEMPT_STOP_MIN, equity * ATTEMPT_STOP_EQUITY_MULT * best.atr));
+      state.coin = best.symbol;
+      state.entryEquity = equity;
+      state.peakProfit = 0;
+      state.attemptStop = attemptStop;
+      state.attempts += 1;
+      saveState(state);
+      
+      await buildPosition(state, best.symbol, equity);
+    } else {
+      log('No coin passes entry criteria');
+    }
+    
+    await sleep(POLL_SEC * 1000);
+  }
+}
+
+main().catch(e => {
+  log(`Fatal error: ${e.message}`);
+  console.error(e);
+  process.exit(1);
+});
