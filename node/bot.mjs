@@ -52,7 +52,7 @@ const MIN_FILLS = 12;
 const FILL_ROUNDTRIP_NOTIONAL = 250;
 const MAX_TRANCHES = 500;
 const MIN_REMAINDER_NOTIONAL = 50;
-const TARGET_EQUIPMENT = 0.40; // 40% of equity via DCA (live #1 built ~23%; venue cap punishes big tranches)
+const TARGET_EQUIPMENT = 0.60; // split 2 aggressive (John): 60% equity via DCA chasing #1
 
 // Entry thresholds
 const MOM_THRESHOLD = 2.8;
@@ -68,8 +68,8 @@ const MOM_BYPASS_VOL_LOW = 3.6;
 const TARGET_LOCK_RATIO = 0.82;
 const STOP_LOSS_ATTEMPT = -320; // fallback for legacy state
 const ATTEMPT_STOP_MIN = 250;
-const ATTEMPT_STOP_MAX = 500;
-const ATTEMPT_STOP_EQUITY_MULT = 0.40 * 1.15; // target exposure * equity * atr * 1.15
+const ATTEMPT_STOP_MAX = 700;
+const ATTEMPT_STOP_EQUITY_MULT = 0.60 * 1.15; // target exposure * equity * atr * 1.15
 const GIVEBACK_MULT = 0.38;
 const GIVEBACK_MIN = 150;
 const PEAK_PROFIT_TRIGGER = 260;
@@ -901,7 +901,7 @@ async function fetchTarget(state) {
       const top = data.entries.find(e => !String(e.title || '').includes('Garuda')) || data.entries[0];
       const topProfit = top.values?.raw_profit_usd ?? 0;
       // John rule: lock the split once profit reaches 2x the #1 rival
-      const target = Math.min(600, Math.max(170, 2 * topProfit));
+      const target = Math.min(1500, Math.max(170, 2 * topProfit)); // aggressive split 2 cap
       if (target !== state.target) {
         state.target = target;
         state.lastLbFetch = now;
@@ -1115,7 +1115,7 @@ async function main() {
       // DCA top-up: keep accumulating toward target while attempt is healthy
       const exposureNow = currentPos ? currentPos.market_value : 0;
       const topUpDue = !state.lastTopUp || (now - state.lastTopUp > 2 * 60 * 1000);
-      if (exposureNow < 0.36 * equity && attemptProfit > -0.6 * state.attemptStop && minsLeft > 90 && topUpDue) {
+      if (exposureNow < 0.55 * equity && attemptProfit > -0.6 * state.attemptStop && minsLeft > 90 && topUpDue) {
         log(`DCA top-up ${state.coin}: exposure ${exposureNow.toFixed(2)} < 36% equity, attemptProfit=${attemptProfit.toFixed(2)}`);
         state.lastTopUp = now;
         saveState(state);
