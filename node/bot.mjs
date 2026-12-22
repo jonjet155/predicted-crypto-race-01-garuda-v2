@@ -1101,7 +1101,7 @@ async function main() {
       
       // DCA top-up: keep accumulating toward target while attempt is healthy
       const exposureNow = currentPos ? currentPos.market_value : 0;
-      const topUpDue = !state.lastTopUp || (now - state.lastTopUp > 10 * 60 * 1000);
+      const topUpDue = !state.lastTopUp || (now - state.lastTopUp > 2 * 60 * 1000);
       if (exposureNow < 0.36 * equity && attemptProfit > -0.6 * state.attemptStop && minsLeft > 90 && topUpDue) {
         log(`DCA top-up ${state.coin}: exposure ${exposureNow.toFixed(2)} < 36% equity, attemptProfit=${attemptProfit.toFixed(2)}`);
         state.lastTopUp = now;
