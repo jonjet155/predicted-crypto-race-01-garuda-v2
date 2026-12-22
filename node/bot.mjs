@@ -184,6 +184,7 @@ function loadState() {
       target: 1000,
       attemptStop: 320,
       clientOrderSeq: 0,
+      seq: 0,
     };
   }
 }
@@ -193,7 +194,8 @@ function saveState(state) {
 }
 
 function nextClientOrderId(state) {
-  state.clientOrderSeq += 1;
+  state.clientOrderSeq = (state.clientOrderSeq ?? state.seq ?? 0) + 1;
+  state.seq = state.clientOrderSeq;
   saveState(state);
   return `mf1.${RACE_COMMIT8}.${state.clientOrderSeq}`;
 }
@@ -206,7 +208,8 @@ async function getAccount() {
 
 async function getPositions() {
   const res = await apiRequest('GET', '/positions');
-  return res.map(p => ({
+  const items = Array.isArray(res?.items) ? res.items : Array.isArray(res) ? res : [];
+  return items.map(p => ({
     ...p,
     qty: toNum(p.qty),
     mark_price: toNum(p.mark_price),
@@ -216,7 +219,8 @@ async function getPositions() {
 
 async function getOrders() {
   const res = await apiRequest('GET', '/orders');
-  return res.map(o => ({
+  const items = Array.isArray(res?.items) ? res.items : Array.isArray(res) ? res : [];
+  return items.map(o => ({
     ...o,
     filled_qty: toNum(o.filled_qty),
     avg_fill_price: toNum(o.avg_fill_price),
@@ -228,7 +232,8 @@ async function getOrders() {
 
 async function getFills() {
   const res = await apiRequest('GET', '/fills');
-  return res.map(f => ({
+  const items = Array.isArray(res?.items) ? res.items : Array.isArray(res) ? res : [];
+  return items.map(f => ({
     ...f,
     qty: toNum(f.qty),
     price: toNum(f.price),
@@ -248,8 +253,8 @@ async function placeOrder(params) {
     time_in_force,
   };
   if (notional !== undefined) body.notional = Number(notional).toFixed(2);
-  if (qty !== undefined) body.qty = Number(qty);
-  if (limit_price !== undefined) body.limit_price = Number(limit_price);
+  if (qty !== undefined) body.qty = Number(qty).toFixed(8);
+  if (limit_price !== undefined) body.limit_price = String(Number(limit_price));
   const res = await apiRequest('POST', '/orders', body);
   // Response: {order:{status, filled_qty, avg_fill_price, reason}, receipt:{...}}
   // Coerce numeric fields in order
