@@ -547,7 +547,7 @@ async function flattenPositions(state, reason) {
                 log(`Sell retry failed: ${retryStatus || 'zero-fill'}`);
               } else {
                 log(`Sell retry half-size filled: ${symbol} qty=${retryFilled.toFixed(8)} id=${retryId}`);
-                remaining -= retryFilled;
+                remaining -= retryFilled > 0 ? retryFilled : halfQty;
               }
             } catch (e2) {
               log(`Sell retry error: ${e2.message}`);
@@ -555,7 +555,7 @@ async function flattenPositions(state, reason) {
           }
         } else {
           log(`Sell order placed: ${symbol} qty=${chunkQty.toFixed(8)} filled=${filledQty.toFixed(8)} id=${clientOrderId}`);
-          remaining -= filledQty;
+          remaining -= filledQty > 0 ? filledQty : chunkQty;
         }
       } catch (e) {
         log(`Sell order error: ${e.message}`);
@@ -570,6 +570,17 @@ async function flattenPositions(state, reason) {
               const newCap = maxQty * markPrice * 0.95;
               setLearnedCap(symbol, newCap);
               log(`Sell volume_cap (exception): cap ${newCap.toFixed(2)}`); await sleep(10000); continue;
+            }
+          } catch {}
+        }
+        if (e.statusCode === 429) { await sleep(3000); continue; }
+        if (e.statusCode === 422 && e.responseBody) {
+          try {
+            const errData = JSON.parse(e.responseBody);
+            if (errData.details?.reason === 'cash_only' && errData.details?.max_qty !== undefined) {
+              remaining = Math.min(remaining, parseFloat(errData.details.max_qty));
+              log(`Sell cash_only: remaining set to actual holdings ${remaining}`);
+              await sleep(1000); continue;
             }
           } catch {}
         }
