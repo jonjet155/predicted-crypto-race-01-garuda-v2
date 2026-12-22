@@ -899,7 +899,7 @@ async function fetchTarget(state) {
       const top = data.entries.find(e => !String(e.title || '').includes('Garuda')) || data.entries[0];
       const topProfit = top.values?.raw_profit_usd ?? 0;
       // John rule: lock the split once profit reaches 2x the #1 rival
-      const target = Math.min(1500, Math.max(170, 2 * topProfit)); // aggressive split 2 cap
+      const target = Math.min(1000, Math.max(170, 2 * topProfit)); // John: stop/lock once split profit hits thousands
       if (target !== state.target) {
         state.target = target;
         state.lastLbFetch = now;
