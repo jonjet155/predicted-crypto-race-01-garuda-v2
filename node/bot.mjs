@@ -43,14 +43,16 @@ const UNIVERSE = [
 ];
 
 const DUST_THRESHOLD = 5;
-const TRANCHE_SLEEP_MS = 350;
+const TRANCHE_SLEEP_MS = 2500; // DCA pace copied from live #1: small tranches avoid the per-minute volume cap
+const FLATTEN_SLEEP_MS = 800;
+const DCA_TRANCHE_MAX = 300;
 const KRAKEN_SLEEP_MS = 350;
 const MIN_CANDLES = 160;
 const MIN_FILLS = 12;
 const FILL_ROUNDTRIP_NOTIONAL = 250;
-const MAX_TRANCHES = 200;
-const MIN_REMAINDER_NOTIONAL = 150;
-const TARGET_EQUIPMENT = 0.98; // 98% of equity
+const MAX_TRANCHES = 500;
+const MIN_REMAINDER_NOTIONAL = 50;
+const TARGET_EQUIPMENT = 0.40; // 40% of equity via DCA (live #1 built ~23%; venue cap punishes big tranches)
 
 // Entry thresholds
 const MOM_THRESHOLD = 2.8;
@@ -65,9 +67,9 @@ const MOM_BYPASS_VOL_LOW = 3.6;
 // Exit thresholds
 const TARGET_LOCK_RATIO = 0.82;
 const STOP_LOSS_ATTEMPT = -320; // fallback for legacy state
-const ATTEMPT_STOP_MIN = 320;
-const ATTEMPT_STOP_MAX = 560;
-const ATTEMPT_STOP_EQUITY_MULT = 0.98 * 1.15; // 0.98 * equity * atr * 1.15
+const ATTEMPT_STOP_MIN = 250;
+const ATTEMPT_STOP_MAX = 500;
+const ATTEMPT_STOP_EQUITY_MULT = 0.40 * 1.15; // target exposure * equity * atr * 1.15
 const GIVEBACK_MULT = 0.38;
 const GIVEBACK_MIN = 150;
 const PEAK_PROFIT_TRIGGER = 260;
@@ -82,7 +84,7 @@ const learnedCaps = new Map();
 
 // Per-coin blocked tracking (when learned cap falls below $600)
 const blockedCoins = new Map();
-const BLOCKED_CAP_FLOOR = 600;
+const BLOCKED_CAP_FLOOR = 80; // DCA tranches adapt down; only truly illiquid coins block
 const BLOCKED_DURATION_MS = 45 * 60 * 1000;
 
 // ============================================================
@@ -483,7 +485,7 @@ function isBlocked(symbol) {
 async function flattenPositions(state, reason) {
   log(`Flattening: ${reason}`);
   const posAfterBuild = await getPositions();
-  const nonDust = getNonDustPositions(positions);
+  const nonDust = getNonDustPositions(posAfterBuild);
   
   for (const pos of nonDust) {
     const symbol = pos.symbol;
@@ -494,7 +496,7 @@ async function flattenPositions(state, reason) {
     let chunkCount = 0;
     while (remaining > 0 && chunkCount < MAX_TRANCHES) {
       const learnedCap = getLearnedCap(symbol);
-      const chunkQty = Math.min(remaining, learnedCap / markPrice);
+      const chunkQty = Math.min(remaining, Math.max(learnedCap, 1000) / markPrice);
       const clientOrderId = nextClientOrderId(state);
       try {
         const res = await placeOrder({
@@ -600,7 +602,7 @@ async function flattenPositions(state, reason) {
         }
       }
       chunkCount++;
-      await sleep(TRANCHE_SLEEP_MS);
+      await sleep(FLATTEN_SLEEP_MS);
     }
     
     if (remaining > 0) {
@@ -635,13 +637,16 @@ async function buildPosition(state, symbol, equity) {
     log(`Warning: no lastClose for ${symbol}, using universe cap only`);
   }
   
-  let remaining = targetNotional;
+  const existing = (await getPositions()).find(p => p.symbol === symbol);
+  const existingValue = existing ? existing.market_value : 0;
+  let remaining = Math.max(0, targetNotional - existingValue);
+  log(`DCA build ${symbol}: existing ${existingValue.toFixed(2)}, remaining to target ${remaining.toFixed(2)}`);
   let trancheCount = 0;
   let anyBuyFilled = false;
   
   while (remaining >= MIN_REMAINDER_NOTIONAL && trancheCount < MAX_TRANCHES) {
     const learnedCap = getLearnedCap(symbol);
-    const tranche = Math.min(remaining, learnedCap);
+    const tranche = Math.min(remaining, learnedCap, DCA_TRANCHE_MAX);
     const clientOrderId = nextClientOrderId(state);
     
     try {
@@ -1094,6 +1099,16 @@ async function main() {
         continue;
       }
       
+      // DCA top-up: keep accumulating toward target while attempt is healthy
+      const exposureNow = currentPos ? currentPos.market_value : 0;
+      const topUpDue = !state.lastTopUp || (now - state.lastTopUp > 10 * 60 * 1000);
+      if (exposureNow < 0.36 * equity && attemptProfit > -0.6 * state.attemptStop && minsLeft > 90 && topUpDue) {
+        log(`DCA top-up ${state.coin}: exposure ${exposureNow.toFixed(2)} < 36% equity, attemptProfit=${attemptProfit.toFixed(2)}`);
+        state.lastTopUp = now;
+        saveState(state);
+        try { await buildPosition(state, state.coin, equity); } catch (e) { log(`Top-up error: ${e.message}`); }
+      }
+
       // Still in position, continue monitoring
       await sleep(POLL_SEC * 1000);
       continue;
