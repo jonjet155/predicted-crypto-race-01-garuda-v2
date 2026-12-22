@@ -524,9 +524,7 @@ async function flattenPositions(state, reason) {
             // Update learned cap: allowed notional = max_qty * markPrice * 0.95
             const newCap = maxQty * markPrice * 0.95;
             setLearnedCap(symbol, newCap);
-            log(`Sell volume_cap: updated learned cap for ${symbol} to ${newCap.toFixed(2)}, retrying with smaller chunk`);
-            // Continue the loop with updated learned cap
-            continue;
+            log(`Sell volume_cap: cap ${newCap.toFixed(2)}`); await sleep(10000); continue;
           }
         }
         
@@ -571,8 +569,7 @@ async function flattenPositions(state, reason) {
               const maxQty = errData.details.max_qty;
               const newCap = maxQty * markPrice * 0.95;
               setLearnedCap(symbol, newCap);
-              log(`Sell volume_cap (exception): updated learned cap for ${symbol} to ${newCap.toFixed(2)}, retrying with smaller chunk`);
-              continue;
+              log(`Sell volume_cap (exception): cap ${newCap.toFixed(2)}`); await sleep(10000); continue;
             }
           } catch {}
         }
@@ -637,6 +634,7 @@ async function buildPosition(state, symbol, equity) {
     log(`Warning: no lastClose for ${symbol}, using universe cap only`);
   }
   
+  learnedCaps.set(symbol, DCA_TRANCHE_MAX);
   const existing = (await getPositions()).find(p => p.symbol === symbol);
   const existingValue = existing ? existing.market_value : 0;
   let remaining = Math.max(0, targetNotional - existingValue);
@@ -646,7 +644,7 @@ async function buildPosition(state, symbol, equity) {
   
   while (remaining >= MIN_REMAINDER_NOTIONAL && trancheCount < MAX_TRANCHES) {
     const learnedCap = getLearnedCap(symbol);
-    const tranche = Math.min(remaining, Math.max(learnedCap, 60), DCA_TRANCHE_MAX); // cap fluctuates per minute; floor tranche at $60 like live #1
+    const tranche = Math.min(remaining, learnedCap, DCA_TRANCHE_MAX);
     const clientOrderId = nextClientOrderId(state);
     
     try {
@@ -675,9 +673,9 @@ async function buildPosition(state, symbol, equity) {
           // Update learned cap: allowed notional = max_qty * lastClose * 0.95
           const newCap = maxQty * lastClose * 0.95;
           setLearnedCap(symbol, newCap);
-          log(`Buy volume_cap: updated learned cap for ${symbol} to ${newCap.toFixed(2)}, continuing with smaller tranche`);
-          // Continue the loop with updated learned cap
-          continue;
+          log(`Buy volume_cap: cap ${newCap.toFixed(2)}`);
+          if (newCap < 40) { log('Cap too small, pausing build until next top-up'); return anyBuyFilled; }
+          await sleep(15000); continue;
         }
       }
       
