@@ -160,42 +160,30 @@ async function krakenRequest(pair) {
   return httpRequest(options);
 }
 
-async function leaderboardRequest() {
-  const url = new URL(LEADERBOARD_URL);
-  const options = {
-    hostname: 'make.fun',
-    path: url.pathname + url.search,
-    method: 'GET',
-    headers: { 'User-Agent': 'Mozilla/5.0 (compatible; GarudaGammaDesk/1.0)' },
-  };
-  return httpRequest(options);
+function toNum(val) {
+  // Coerce numeric API strings to numbers
+  if (val === undefined || val === null || val === '') return 0;
+  const n = Number(val);
+  return isFinite(n) ? n : 0;
 }
-
-// ============================================================
-// STATE MANAGEMENT
-// ============================================================
 
 function loadState() {
   try {
     const data = fs.readFileSync(STATE_PATH, 'utf8');
-    const state = JSON.parse(data);
-    // Default attemptStop for legacy state files
-    if (state.attemptStop === undefined) state.attemptStop = 320;
-    return state;
+    return JSON.parse(data);
   } catch {
     return {
-      seq: 0,
-      splitIdx: -1,
+      splitIdx: 0,
       splitStartEquity: 0,
       locked: false,
       attempts: 0,
-      cooldownUntil: 0,
+      peakProfit: 0,
       coin: null,
       entryEquity: 0,
-      peakProfit: 0,
-      target: 460,
-      lastLbFetch: 0,
+      cooldownUntil: 0,
+      target: 1000,
       attemptStop: 320,
+      clientOrderSeq: 0,
     };
   }
 }
@@ -205,27 +193,9 @@ function saveState(state) {
 }
 
 function nextClientOrderId(state) {
-  state.seq += 1;
+  state.clientOrderSeq += 1;
   saveState(state);
-  return `mf1.${RACE_COMMIT8}.${state.seq}`;
-}
-
-// ============================================================
-// API WRAPPERS
-// ============================================================
-
-function unwrapItems(response) {
-  // API returns {items: [...], has_more} or just [...] for positions
-  if (Array.isArray(response)) return response;
-  if (response && Array.isArray(response.items)) return response.items;
-  return [];
-}
-
-function toNum(val) {
-  // Coerce numeric API strings to numbers
-  if (val === undefined || val === null || val === '') return 0;
-  const n = Number(val);
-  return isFinite(n) ? n : 0;
+  return `mf1.${RACE_COMMIT8}.${state.clientOrderSeq}`;
 }
 
 async function getAccount() {
@@ -236,9 +206,7 @@ async function getAccount() {
 
 async function getPositions() {
   const res = await apiRequest('GET', '/positions');
-  const items = unwrapItems(res);
-  // Coerce numeric fields in each position
-  return items.map(p => ({
+  return res.map(p => ({
     ...p,
     qty: toNum(p.qty),
     mark_price: toNum(p.mark_price),
@@ -246,10 +214,9 @@ async function getPositions() {
   }));
 }
 
-async function getOrders(limit = 200) {
-  const res = await apiRequest('GET', `/orders?limit=${limit}`);
-  const items = unwrapItems(res);
-  return items.map(o => ({
+async function getOrders() {
+  const res = await apiRequest('GET', '/orders');
+  return res.map(o => ({
     ...o,
     filled_qty: toNum(o.filled_qty),
     avg_fill_price: toNum(o.avg_fill_price),
@@ -259,10 +226,9 @@ async function getOrders(limit = 200) {
   }));
 }
 
-async function getFills(limit = 200) {
-  const res = await apiRequest('GET', `/fills?limit=${limit}`);
-  const items = unwrapItems(res);
-  return items.map(f => ({
+async function getFills() {
+  const res = await apiRequest('GET', '/fills');
+  return res.map(f => ({
     ...f,
     qty: toNum(f.qty),
     price: toNum(f.price),
@@ -281,9 +247,9 @@ async function placeOrder(params) {
     type,
     time_in_force,
   };
-  if (notional !== undefined) body.notional = notional.toFixed(2);
-  if (qty !== undefined) body.qty = qty;
-  if (limit_price !== undefined) body.limit_price = limit_price;
+  if (notional !== undefined) body.notional = Number(notional).toFixed(2);
+  if (qty !== undefined) body.qty = Number(qty);
+  if (limit_price !== undefined) body.limit_price = Number(limit_price);
   const res = await apiRequest('POST', '/orders', body);
   // Response: {order:{status, filled_qty, avg_fill_price, reason}, receipt:{...}}
   // Coerce numeric fields in order
@@ -334,98 +300,61 @@ function computeATR(candles, period = 14) {
     const tr = Math.max(h - l, Math.abs(h - pc), Math.abs(l - pc));
     trSum += tr;
   }
-  let atr = trSum / period;
-  for (let i = period + 1; i < candles.length; i++) {
-    const h = candles[i].high;
-    const l = candles[i].low;
-    const pc = candles[i - 1].close;
-    const tr = Math.max(h - l, Math.abs(h - pc), Math.abs(l - pc));
-    atr = (atr * (period - 1) + tr) / period;
-  }
-  return atr / candles[candles.length - 1].close; // as fraction of price
+  return trSum / period;
 }
 
-function computeSignal(candles) {
-  if (candles.length < MIN_CANDLES) return null;
+async function fetchSignalForCoin(coin) {
+  const data = await krakenRequest(coin.pair);
+  const candles = parseKrakenOHLC(data, coin.pair);
+  if (!candles || candles.length < MIN_CANDLES) return null;
+  
   const closes = candles.map(c => c.close);
-  const highs = candles.map(c => c.high);
   const volumes = candles.map(c => c.volume);
-  const last = closes[closes.length - 1];
   
-  // Returns
-  const r1 = (last - closes[closes.length - 13]) / closes[closes.length - 13];
-  const r4 = (last - closes[closes.length - 49]) / closes[closes.length - 49];
-  const r12 = (last - closes[closes.length - 145]) / closes[closes.length - 145];
+  const ema10 = computeEMA(closes, 10);
+  const ema20 = computeEMA(closes, 20);
+  const ema50 = computeEMA(closes, 50);
+  const ema100 = computeEMA(closes, 100);
   
-  // ATR14 as fraction
+  if (!ema10 || !ema20 || !ema50 || !ema100) return null;
+  
+  const mom = (closes[closes.length - 1] - closes[closes.length - 5]) / closes[closes.length - 5] * 100;
+  const r1 = (closes[closes.length - 1] - closes[closes.length - 2]) / closes[closes.length - 2];
+  const r4 = (closes[closes.length - 1] - closes[closes.length - 5]) / closes[closes.length - 5];
+  
+  const volAvg5 = volumes.slice(-5).reduce((a, b) => a + b, 0) / 5;
+  const volAvg20 = volumes.slice(-20).reduce((a, b) => a + b, 0) / 20;
+  const volSurge = volAvg5 / volAvg20 - 1;
+  
+  const breakout = closes[closes.length - 1] > Math.max(...closes.slice(-20, -1));
+  const trend = (ema10 - ema100) / ema100;
+  
   const atr = computeATR(candles, 14);
-  if (!atr || atr === 0) return null;
   
-  // Trend: last / EMA48(last 96) - 1
-  const ema48 = computeEMA(closes.slice(-96), 48);
-  if (!ema48) return null;
-  const trend = last / ema48 - 1;
-  
-  // Breakout: last >= 0.9985 * max high of previous 48 bars
-  const maxHigh48 = Math.max(...highs.slice(-49, -1));
-  const breakout = last >= 0.9985 * maxHigh48;
-  
-  // Volume surge
-  const meanVol12 = volumes.slice(-12).reduce((a, b) => a + b, 0) / 12;
-  const meanVol48 = volumes.slice(-60, -12).reduce((a, b) => a + b, 0) / 48;
-  const volSurge = meanVol48 > 0 ? meanVol12 / meanVol48 : 0;
-  
-  // Momentum score
-  const mom = 2.2 * r1 / (atr * Math.sqrt(12)) +
-              1.6 * r4 / (atr * Math.sqrt(48)) +
-              1.0 * r12 / (atr * Math.sqrt(144)) +
-              0.25 * trend / atr;
-  
-  return { mom, r1, r4, r12, atr, trend, breakout, volSurge, last };
+  return {
+    symbol: coin.symbol,
+    mom,
+    r1,
+    r4,
+    volSurge,
+    breakout,
+    trend,
+    atr: atr ?? 0,
+  };
 }
 
 async function fetchAllSignals() {
-  const results = [];
+  const signals = [];
   for (const coin of UNIVERSE) {
     try {
-      const data = await krakenRequest(coin.pair);
-      const candles = parseKrakenOHLC(data, coin.pair);
-      if (candles && candles.length >= MIN_CANDLES) {
-        const sig = computeSignal(candles);
-        if (sig) {
-          results.push({ ...coin, ...sig });
-        }
-      }
+      const sig = await fetchSignalForCoin(coin);
+      if (sig) signals.push(sig);
     } catch (e) {
-      log(`Kraken fetch failed for ${coin.symbol}: ${e.message}`);
+      log(`Signal fetch failed for ${coin.symbol}: ${e.message}`);
     }
     await sleep(KRAKEN_SLEEP_MS);
   }
-  return results;
-}
-
-// ============================================================
-// LEADERBOARD TARGET
-// ============================================================
-
-async function fetchTarget(state) {
-  const now = Date.now();
-  if (now - state.lastLbFetch < 10 * 60 * 1000) return state.target;
-  try {
-    const data = await leaderboardRequest();
-    const topProfit = data?.entries?.[0]?.values?.raw_profit_usd;
-    if (typeof topProfit === 'number' && isFinite(topProfit)) {
-      const target = Math.max(460, Math.min(1200, topProfit / 2 + 160));
-      state.target = target;
-      state.lastLbFetch = now;
-      saveState(state);
-      log(`Leaderboard target updated: ${target} (topProfit=${topProfit})`);
-      return target;
-    }
-  } catch (e) {
-    log(`Leaderboard fetch failed: ${e.message}, keeping target ${state.target}`);
-  }
-  return state.target;
+  return signals;
 }
 
 // ============================================================
@@ -505,7 +434,7 @@ async function flattenPositions(state, reason) {
           client_order_id: clientOrderId,
           symbol,
           side: 'sell',
-          qty: chunkQty.toFixed(8),
+          qty: chunkQty,
         });
         const order = res.order;
         const status = order?.status;
@@ -520,7 +449,7 @@ async function flattenPositions(state, reason) {
                 client_order_id: retryId,
                 symbol,
                 side: 'sell',
-                qty: halfQty.toFixed(8),
+                qty: halfQty,
               });
               const retryOrder = retryRes.order;
               const retryStatus = retryOrder?.status;
@@ -548,7 +477,7 @@ async function flattenPositions(state, reason) {
               client_order_id: retryId,
               symbol,
               side: 'sell',
-              qty: halfQty.toFixed(8),
+              qty: halfQty,
             });
             const retryOrder = retryRes.order;
             const retryStatus = retryOrder?.status;
@@ -575,7 +504,7 @@ async function flattenPositions(state, reason) {
 
 async function buildPosition(state, symbol, equity) {
   const coin = UNIVERSE.find(c => c.symbol === symbol);
-  if (!coin) return;
+  if (!coin) return false;
   
   const targetNotional = equity * TARGET_EQUIPMENT;
   let remaining = targetNotional;
@@ -583,7 +512,8 @@ async function buildPosition(state, symbol, equity) {
   
   log(`Building position: ${symbol} targetNotional=${targetNotional.toFixed(2)} cap=${cap}`);
   
-  while (remaining >= MIN_REMAINDER_NOTIONAL) {
+  let anyBuyFilled = false;
+  while (remaining >= MIN_REMAINDER_NOTIONAL && !anyBuyFilled) {
     const tranche = Math.min(remaining, cap);
     const clientOrderId = nextClientOrderId(state);
     try {
@@ -591,7 +521,7 @@ async function buildPosition(state, symbol, equity) {
         client_order_id: clientOrderId,
         symbol,
         side: 'buy',
-        notional: tranche.toFixed(2),
+        notional: tranche,
       });
       const order = res.order;
       const status = order?.status;
@@ -606,7 +536,7 @@ async function buildPosition(state, symbol, equity) {
               client_order_id: retryId,
               symbol,
               side: 'buy',
-              notional: halfTranche.toFixed(2),
+              notional: halfTranche,
             });
             const retryOrder = retryRes.order;
             const retryStatus = retryOrder?.status;
@@ -616,6 +546,7 @@ async function buildPosition(state, symbol, equity) {
             } else {
               log(`Buy retry half-size filled: ${symbol} notional=${halfTranche.toFixed(2)} filled_qty=${retryFilled.toFixed(8)} id=${retryId}`);
               remaining -= halfTranche;
+              anyBuyFilled = true;
             }
           } catch (e2) {
             log(`Buy retry error: ${e2.message}`);
@@ -627,6 +558,7 @@ async function buildPosition(state, symbol, equity) {
       } else {
         log(`Buy order placed: ${symbol} notional=${tranche.toFixed(2)} filled_qty=${filledQty.toFixed(8)} id=${clientOrderId}`);
         remaining -= tranche;
+        anyBuyFilled = true;
       }
     } catch (e) {
       log(`Buy order error: ${e.message}`);
@@ -639,7 +571,7 @@ async function buildPosition(state, symbol, equity) {
             client_order_id: retryId,
             symbol,
             side: 'buy',
-            notional: halfTranche.toFixed(2),
+            notional: halfTranche,
           });
           const retryOrder = retryRes.order;
           const retryStatus = retryOrder?.status;
@@ -649,6 +581,7 @@ async function buildPosition(state, symbol, equity) {
           } else {
             log(`Buy retry half-size filled: ${symbol} notional=${halfTranche.toFixed(2)} filled_qty=${retryFilled.toFixed(8)} id=${retryId}`);
             remaining -= halfTranche;
+            anyBuyFilled = true;
           }
         } catch (e2) {
           log(`Buy retry error: ${e2.message}`);
@@ -664,6 +597,9 @@ async function buildPosition(state, symbol, equity) {
   if (remaining > 0) {
     log(`Build incomplete, remaining notional: ${remaining.toFixed(2)}`);
   }
+  
+  // Return whether any buy order was filled
+  return anyBuyFilled;
 }
 
 // ============================================================
@@ -702,7 +638,7 @@ async function ensureFillsAndTagging(state) {
           client_order_id: clientOrderId,
           symbol: 'BTC-USD',
           side: 'buy',
-          notional: FILL_ROUNDTRIP_NOTIONAL.toFixed(2),
+          notional: FILL_ROUNDTRIP_NOTIONAL,
         });
         log(`Fill round-trip buy: ${FILL_ROUNDTRIP_NOTIONAL} id=${clientOrderId}`);
         await sleep(2000);
@@ -715,9 +651,9 @@ async function ensureFillsAndTagging(state) {
             client_order_id: sellId,
             symbol: 'BTC-USD',
             side: 'sell',
-            qty: btcPos.qty.toFixed(8),
+            qty: btcPos.qty,
           });
-          log(`Fill round-trip sell: ${btcPos.qty} id=${sellId}`);
+          log(`Fill round-trip sell: ${btcPos.qty.toFixed(8)} id=${sellId}`);
         }
         await sleep(2000);
       } catch (e) {
@@ -760,6 +696,38 @@ async function ensureFillsAndTagging(state) {
   }
   
   log('Fills and tagging requirements satisfied');
+}
+
+// ============================================================
+// LEADERBOARD TARGET
+// ============================================================
+
+async function fetchTarget(state) {
+  try {
+    const res = await httpsGet(LEADERBOARD_URL);
+    const data = JSON.parse(res);
+    if (data.entries && data.entries.length > 0) {
+      const top = data.entries[0];
+      const target = top.score ?? 1000;
+      if (target !== state.target) {
+        state.target = target;
+        saveState(state);
+        log(`Target updated from leaderboard: ${target}`);
+      }
+    }
+  } catch (e) {
+    log(`Target fetch failed: ${e.message}`);
+  }
+}
+
+function httpsGet(url) {
+  return new Promise((resolve, reject) => {
+    https.get(url, (res) => {
+      let data = '';
+      res.on('data', chunk => data += chunk);
+      res.on('end', () => resolve(data));
+    }).on('error', reject);
+  });
 }
 
 // ============================================================
@@ -1003,10 +971,27 @@ async function main() {
       state.entryEquity = equity;
       state.peakProfit = 0;
       state.attemptStop = attemptStop;
-      state.attempts += 1;
       saveState(state);
       
       await buildPosition(state, best.symbol, equity);
+      // After buildPosition, check if we have any exposure; if not, don't count attempt
+      const positions = await getPositions();
+      const currentPos = positions.find(p => p.symbol === best.symbol && p.market_value > DUST_THRESHOLD);
+      if (!currentPos) {
+        // No position built - all orders errored/rejected
+        log(`No position built for ${best.symbol}, clearing state, short cooldown`);
+        state.coin = null;
+        state.entryEquity = 0;
+        state.peakProfit = 0;
+        state.attemptStop = 320;
+        // Short 3-minute cooldown instead of burning attempt
+        state.cooldownUntil = Date.now() + 3 * 60 * 1000;
+        saveState(state);
+      } else {
+        // Position successfully built - count the attempt
+        state.attempts += 1;
+        saveState(state);
+      }
     } else {
       log('No coin passes entry criteria');
     }
