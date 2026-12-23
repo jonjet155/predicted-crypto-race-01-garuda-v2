@@ -62,9 +62,9 @@ const MIN_REMAINDER_NOTIONAL = 50;
 const TARGET_EQUIPMENT = 0.98; // ALL IN chasing #1 (John) // John lesson from race 02 final: profit sebanyak mungkin, concentrate jumpy altcoin
 
 // Entry thresholds
-const MOM_THRESHOLD = 8; // only a real wave: ENA mom 6.9 still dumped
-const R1_THRESHOLD = 0.015;
-const VOL_SURGE_THRESHOLD = 1.5;
+const MOM_THRESHOLD = 12; // only a real wave: ENA mom 6.9 still dumped
+const R1_THRESHOLD = 0.025;
+const VOL_SURGE_THRESHOLD = 2;
 const MOM_THRESHOLD_LOW = 2.2;
 const R1_THRESHOLD_LOW = 0.0018;
 // Momentum thresholds that bypass volume surge requirement
