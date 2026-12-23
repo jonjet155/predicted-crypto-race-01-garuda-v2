@@ -37,6 +37,16 @@ const UNIVERSE = [
   { symbol: 'HYPE-USD', pair: 'HYPEUSD', cap: 3000 },
   { symbol: 'ZEC-USD', pair: 'ZECUSD', cap: 3000 },
   { symbol: 'XLM-USD', pair: 'XLMUSD', cap: 3000 },
+  { symbol: 'AAVE-USD', pair: 'AAVEUSD', cap: 3000 },
+  { symbol: 'ENA-USD', pair: 'ENAUSD', cap: 3000 },
+  { symbol: 'INJ-USD', pair: 'INJUSD', cap: 3000 },
+  { symbol: 'NEAR-USD', pair: 'NEARUSD', cap: 3000 },
+  { symbol: 'PEPE-USD', pair: 'PEPEUSD', cap: 3000 },
+  { symbol: 'QNT-USD', pair: 'QNTUSD', cap: 3000 },
+  { symbol: 'STRK-USD', pair: 'STRKUSD', cap: 3000 },
+  { symbol: 'TAO-USD', pair: 'TAOUSD', cap: 3000 },
+  { symbol: 'UNI-USD', pair: 'UNIUSD', cap: 3000 },
+  { symbol: 'XMR-USD', pair: 'XMRUSD', cap: 3000 },
 ];
 
 const DUST_THRESHOLD = 5;
