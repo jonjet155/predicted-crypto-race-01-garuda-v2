@@ -581,6 +581,7 @@ async function flattenPositions(state, reason) {
             }
           } catch {}
         }
+        if (e.statusCode === 400 && e.responseBody && e.responseBody.includes('"held":"0"')) { log('Sell held=0: position already closed'); remaining = 0; break; }
         if (e.statusCode === 429) { await sleep(3000); continue; }
         if (e.statusCode === 422 && e.responseBody) {
           try {
