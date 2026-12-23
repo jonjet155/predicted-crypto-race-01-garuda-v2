@@ -504,7 +504,7 @@ async function flattenPositions(state, reason) {
     let chunkCount = 0;
     while (remaining > 0 && chunkCount < MAX_TRANCHES) {
       const learnedCap = getLearnedCap(symbol);
-      const chunkQty = Math.min(remaining, Math.max(learnedCap, 1000) / markPrice);
+      const chunkQty = Math.floor(Math.min(remaining, Math.max(learnedCap, 1000) / markPrice) * 100000) / 100000; // qty_increment step 0.00001
       const clientOrderId = nextClientOrderId(state);
       try {
         const res = await placeOrder({
@@ -538,7 +538,7 @@ async function flattenPositions(state, reason) {
         
         if (status === 'rejected' || status === 'cancelled' || (filledQty === 0 && status !== 'accepted')) {
           log(`Sell order ${status || 'zero-fill'}: ${symbol} qty=${chunkQty.toFixed(8)} id=${clientOrderId}, retrying half-size...`);
-          const halfQty = chunkQty / 2;
+          const halfQty = Math.floor(chunkQty / 2 * 100000) / 100000;
           if (halfQty > 0.00001) {
             const retryId = nextClientOrderId(state);
             try {
@@ -593,7 +593,7 @@ async function flattenPositions(state, reason) {
           } catch {}
         }
         // retry once at half size
-        const halfQty = chunkQty / 2;
+        const halfQty = Math.floor(chunkQty / 2 * 100000) / 100000;
         if (halfQty > 0.00001) {
           const retryId = nextClientOrderId(state);
           try {
