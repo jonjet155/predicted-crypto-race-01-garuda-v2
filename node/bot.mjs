@@ -504,7 +504,7 @@ async function flattenPositions(state, reason) {
     let chunkCount = 0;
     while (remaining > 0 && chunkCount < MAX_TRANCHES) {
       const learnedCap = getLearnedCap(symbol);
-      const chunkQty = Math.floor(Math.min(remaining, Math.max(learnedCap, 1000) / markPrice) * 100000) / 100000; // qty_increment step 0.00001
+      const chunkQty = remaining * markPrice < 2000 ? remaining : Math.floor(Math.min(remaining, Math.max(learnedCap, 1000) / markPrice) * 100000) / 100000; // exact close for small remainder
       const clientOrderId = nextClientOrderId(state);
       try {
         const res = await placeOrder({
@@ -582,6 +582,7 @@ async function flattenPositions(state, reason) {
           } catch {}
         }
         if (e.statusCode === 400 && e.responseBody && e.responseBody.includes('"held":"0"')) { log('Sell held=0: position already closed'); remaining = 0; break; }
+        if (e.statusCode === 400) { log('Sell 400 unrecoverable, stopping flatten loop'); break; }
         if (e.statusCode === 429) { await sleep(3000); continue; }
         if (e.statusCode === 422 && e.responseBody) {
           try {
