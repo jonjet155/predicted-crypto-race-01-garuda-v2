@@ -65,8 +65,8 @@ const TARGET_EQUIPMENT = 0.98; // ALL IN chasing #1 (John) // John lesson from r
 const MOM_THRESHOLD = 12; // only a real wave: ENA mom 6.9 still dumped
 const R1_THRESHOLD = 0.025;
 const VOL_SURGE_THRESHOLD = 2;
-const MOM_THRESHOLD_LOW = 2.2;
-const R1_THRESHOLD_LOW = 0.0018;
+const MOM_THRESHOLD_LOW = 12;
+const R1_THRESHOLD_LOW = 0.025;
 // Momentum thresholds that bypass volume surge requirement
 const MOM_BYPASS_VOL = 4.2;
 const MOM_BYPASS_VOL_LOW = 3.6;
