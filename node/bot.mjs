@@ -37,7 +37,6 @@ const UNIVERSE = [
   { symbol: 'HYPE-USD', pair: 'HYPEUSD', cap: 3000 },
   { symbol: 'ZEC-USD', pair: 'ZECUSD', cap: 3000 },
   { symbol: 'XLM-USD', pair: 'XLMUSD', cap: 3000 },
-  { symbol: 'TRX-USD', pair: 'TRXUSD', cap: 3000 },
 ];
 
 const DUST_THRESHOLD = 5;
@@ -53,9 +52,9 @@ const MIN_REMAINDER_NOTIONAL = 50;
 const TARGET_EQUIPMENT = 0.98; // ALL IN chasing #1 (John) // John lesson from race 02 final: profit sebanyak mungkin, concentrate jumpy altcoin
 
 // Entry thresholds
-const MOM_THRESHOLD = 1.0;
-const R1_THRESHOLD = 0.001;
-const VOL_SURGE_THRESHOLD = 0.55;
+const MOM_THRESHOLD = -5; // John rotate: take strongest available altcoin
+const R1_THRESHOLD = -0.01;
+const VOL_SURGE_THRESHOLD = 0;
 const MOM_THRESHOLD_LOW = 2.2;
 const R1_THRESHOLD_LOW = 0.0018;
 // Momentum thresholds that bypass volume surge requirement
@@ -1045,6 +1044,18 @@ async function main() {
         saveState(state);
       }
       
+      // Manual rotate (John: ganti pair)
+      const rotateFlag = '/home/hatch/workspace/makefun/predicted-crypto-race-01-work/rotate-now';
+      if (fs.existsSync(rotateFlag)) {
+        fs.unlinkSync(rotateFlag);
+        log('Manual rotate: flattening ' + state.coin);
+        await flattenPositions(state, 'manual rotate');
+        state.coin = null; state.entryEquity = 0; state.peakProfit = 0; state.cooldownUntil = 0;
+        saveState(state);
+        await sleep(1000);
+        continue;
+      }
+
       // Exit: attempt stop loss
       if (attemptProfit <= -state.attemptStop) {
         log(`Attempt stop hit: attemptProfit=${attemptProfit.toFixed(2)} <= -${state.attemptStop}`);
@@ -1179,8 +1190,8 @@ async function main() {
       
       const passesMom = s.mom >= momThresh;
       const passesR1 = s.r1 >= r1Thresh;
-      const passesR4 = s.r4 > 0;
-      const passesTrendOrBreakout = s.breakout || s.trend > 0;
+      const passesR4 = s.r4 > -1;
+      const passesTrendOrBreakout = true;
       const bypassesVolSurge = s.mom >= momBypassVol;
       const passesVolSurge = bypassesVolSurge || s.volSurge >= VOL_SURGE_THRESHOLD;
       
