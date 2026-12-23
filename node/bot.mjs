@@ -62,9 +62,9 @@ const MIN_REMAINDER_NOTIONAL = 50;
 const TARGET_EQUIPMENT = 0.98; // ALL IN chasing #1 (John) // John lesson from race 02 final: profit sebanyak mungkin, concentrate jumpy altcoin
 
 // Entry thresholds
-const MOM_THRESHOLD = -5; // John rotate: take strongest available altcoin
-const R1_THRESHOLD = -0.01;
-const VOL_SURGE_THRESHOLD = 0;
+const MOM_THRESHOLD = 2.8; // only enter a coin that is actually running
+const R1_THRESHOLD = 0.0025;
+const VOL_SURGE_THRESHOLD = 0.55;
 const MOM_THRESHOLD_LOW = 2.2;
 const R1_THRESHOLD_LOW = 0.0018;
 // Momentum thresholds that bypass volume surge requirement
@@ -1200,8 +1200,8 @@ async function main() {
       
       const passesMom = s.mom >= momThresh;
       const passesR1 = s.r1 >= r1Thresh;
-      const passesR4 = s.r4 > -1;
-      const passesTrendOrBreakout = true;
+      const passesR4 = s.r4 > 0;
+      const passesTrendOrBreakout = s.breakout || s.trend > 0;
       const bypassesVolSurge = s.mom >= momBypassVol;
       const passesVolSurge = bypassesVolSurge || s.volSurge >= VOL_SURGE_THRESHOLD;
       
