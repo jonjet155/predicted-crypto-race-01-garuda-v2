@@ -583,6 +583,7 @@ async function flattenPositions(state, reason) {
         }
         if (e.statusCode === 400 && e.responseBody && e.responseBody.includes('"held":"0"')) { log('Sell held=0: position already closed'); remaining = 0; break; }
         if (e.statusCode === 400) { log('Sell 400 unrecoverable, stopping flatten loop'); break; }
+        if (e.responseBody && e.responseBody.includes('below_min_qty')) { log('Sell below_min_qty dust, stopping flatten loop'); break; }
         if (e.statusCode === 429) { await sleep(3000); continue; }
         if (e.statusCode === 422 && e.responseBody) {
           try {
